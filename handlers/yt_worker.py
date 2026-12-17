@@ -629,57 +629,102 @@ def environment_value(name):
     return value
 
 
-def build_extractor_args():
-    client = environment_value(
-        "YTDLP_PLAYER_CLIENT"
-    ) or "mweb"
-
-    clients = [
-        item.strip()
-        for item in client.split(",")
-        if item.strip()
-    ]
-
-    if not clients:
-        clients = ["mweb"]
-
-    po_token = environment_value(
-        "YTDLP_PO_TOKEN"
+def _configured_clients():
+    """Player clients set in the environment (YTDLP_PLAYER_CLIENT, or YT_PLAYER_CLIENTS
+    from services/variables.py - both names are read, comma separated)."""
+    raw = (
+        environment_value("YTDLP_PLAYER_CLIENT")
+        or environment_value("YT_PLAYER_CLIENTS")
     )
+    return [item.strip() for item in raw.split(",") if item.strip()]
 
-    po_token_type = environment_value(
-        "YTDLP_PO_TOKEN_TYPE"
-    ) or "mweb.gvs"
 
-    extractor_args = {
-        "youtube": {
-            "player_client": clients,
-        }
-    }
+# Errors that mean "this client got no formats", not "this video is broken".
+_RETRYABLE_MARKERS = (
+    "no video formats",
+    "no formats",
+    "requested format is not available",
+    "failed to extract any player response",
+    "no usable media formats",
+    "no compatible video stream",
+    "no compatible audio stream",
+    "sign in to confirm",
+    "not a bot",
+    "login required",
+)
 
-    if po_token:
-        extractor_args["youtube"]["po_token"] = [
-            f"{po_token_type}+{po_token}"
-        ]
 
+def _retryable_failure(text):
+    text = (text or "").lower()
+    return any(marker in text for marker in _RETRYABLE_MARKERS)
+
+
+def client_candidates():
+    """Player-client sets tried in order until one returns usable formats.
+
+    A single fixed client fails with "no usable player formats" whenever YouTube
+    decides that client needs a PO token, so several sets are tried before giving up."""
+    order = []
+
+    configured = _configured_clients()
+
+    if configured:
+        order.append(configured)
+
+    if environment_value("YTDLP_PO_TOKEN"):
+        # A configured PO token is bound to one client (mweb.gvs by default): try that one early.
+        token_client = (
+            environment_value("YTDLP_PO_TOKEN_TYPE") or "mweb.gvs"
+        ).split(".")[0]
+        order.append([token_client])
+
+    # yt-dlp's own defaults first, then clients that usually work without a PO token.
+    order.extend([[], ["tv_embedded"], ["web_safari"], ["mweb"]])
+
+    unique = []
+
+    for clients in order:
+        if clients not in unique:
+            unique.append(clients)
+
+    return unique
+
+
+def build_extractor_args(clients=None):
+    # clients=None (playlist extraction) keeps the old behaviour: use whatever is configured.
+    if clients is None:
+        clients = _configured_clients()
+
+    youtube = {}
+
+    if clients:
+        youtube["player_client"] = list(clients)
+
+    po_token = environment_value("YTDLP_PO_TOKEN")
+    po_token_type = environment_value("YTDLP_PO_TOKEN_TYPE") or "mweb.gvs"
+
+    if po_token and (
+        not clients or po_token_type.split(".")[0] in clients
+    ):
+        youtube["po_token"] = [f"{po_token_type}+{po_token}"]
+        diagnostic("YouTube PO token configured.")
+    elif po_token:
         diagnostic(
-            "YouTube PO token configured."
+            "YouTube PO token skipped for client set "
+            + ",".join(clients) + "."
         )
-
     else:
-        diagnostic(
-            "No YouTube PO token configured."
-        )
+        diagnostic("No YouTube PO token configured.")
 
     diagnostic(
         "YouTube player clients: "
-        + ", ".join(clients)
+        + (", ".join(clients) if clients else "yt-dlp default")
     )
 
-    return extractor_args
+    return {"youtube": youtube} if youtube else {}
 
 
-def get_options():
+def get_options(clients=None):
     cache_directory = ROOT / "yt_cache"
 
     cache_directory.mkdir(
@@ -725,7 +770,7 @@ def get_options():
             },
         },
 
-        "extractor_args": build_extractor_args(),
+        "extractor_args": build_extractor_args(clients),
 
         "cachedir": str(cache_directory),
 
@@ -1376,7 +1421,7 @@ def verify_output(path):
             )
 
 
-def download_media(url):
+def _download_with_clients(url, clients):
     global LAST_PROGRESS
 
     selected = []
@@ -1466,7 +1511,7 @@ def download_media(url):
                 filename
             ).resolve()
 
-    options = get_options()
+    options = get_options(clients)
 
     options.update(
         {
@@ -1666,6 +1711,35 @@ def download_media(url):
         "title": title[:500],
         "quality": quality,
     }
+
+
+def download_media(url):
+    """Download with the first client set that works (see client_candidates)."""
+    failures = []
+
+    for clients in client_candidates():
+        label = ",".join(clients) if clients else "yt-dlp default"
+
+        try:
+            return _download_with_clients(url, clients)
+
+        except DownloadError as exc:
+            if not _retryable_failure(full_error_text(exc)):
+                raise
+            failures.append(f"{label}: {classify_error(exc)}")
+            warning(f"Client set {label} got no usable formats, trying the next one.")
+
+        except WorkerError as exc:
+            if not _retryable_failure(str(exc)):
+                raise
+            failures.append(f"{label}: {exc}")
+            warning(f"Client set {label} got no usable formats, trying the next one.")
+
+    raise WorkerError(
+        "YouTube returned no usable player formats with any client set ("
+        + " | ".join(failures)
+        + "). This commonly occurs when the server IP is blocked or a PO token is required."
+    )
 
 
 def playlist_entries(url):
