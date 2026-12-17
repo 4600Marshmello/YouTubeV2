@@ -7,3 +7,8 @@ pymongo==4.17.0
 aiohttp==3.14.1
 requests==2.34.2
 psutil>=5.9.0
+
+# Pricing website (webapps/main.py). The bot itself does not import these.
+fastapi>=0.115
+uvicorn[standard]>=0.30
+jinja2>=3.1

@@ -863,6 +863,7 @@ async def main() -> None:
             BotCommand("help", "How to use this bot"),
             BotCommand("usersettings", "Your personal settings (thumbnail)"),
             BotCommand("privacy", "Privacy information"),
+            BotCommand("plans", "Premium plans and pricing"),
         ])
     except Exception as e:
         log.warning("Could not set bot commands: %s", e)
