@@ -158,6 +158,13 @@ TG_UPLOAD_SESSIONS = max(0, min(16, _get_int("TG_UPLOAD_SESSIONS", 8)))
 # not split) is tried again. Only that part is retried, never the whole job.
 UPLOAD_RETRIES = max(1, min(10, _get_int("UPLOAD_RETRIES", 3)))
 
+# ── YouTube blocking the server IP (HTTP 429 / 403, "Only images are available") ──
+# Datacenter IPs (Render, Koyeb, Heroku ...) are often blocked by YouTube. Route yt-dlp through a
+# residential / mobile proxy: http://user:pass@host:port or socks5://user:pass@host:port.
+# Several proxies separated by commas are tried one after the other when one is blocked.
+# YTDLP_PROXIES is read too (same format). Export the cookies from a browser using the same proxy.
+YTDLP_PROXY = (os.environ.get("YTDLP_PROXIES") or os.environ.get("YTDLP_PROXY") or "").strip()
+
 # Optional: force yt-dlp's YouTube player clients (comma separated, e.g. "default,web_embedded").
 # Leave empty (recommended): the bot then tries yt-dlp's own defaults first and falls back to
 # a couple of other client sets when YouTube only hands back a single 360p stream.
