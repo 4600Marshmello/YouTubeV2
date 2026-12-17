@@ -77,6 +77,13 @@ JOBS = {}
 ACTIVE = set()
 TASKS = set()
 
+# YouTube answered "this IP is blocked": until this moment (time.monotonic()) new links get the
+# explanation right away instead of sending more requests, which would keep the block going.
+BLOCKED_UNTIL = 0.0
+BLOCKED_REASON = ""
+
+BLOCK_TAG = "[ip-blocked]"
+
 YOUTUBE_RE = re.compile(
     r"https?://(?:(?:www|m|music)\.)?"
     r"(?:youtube\.com|youtu\.be|youtube-nocookie\.com)/[^\s<>]+",
@@ -923,6 +930,11 @@ async def run_worker(
 
         job.check()
 
+        if failure and failure.startswith(BLOCK_TAG):
+            failure = failure[len(BLOCK_TAG):].strip()
+
+            mark_blocked(failure)
+
         if failure:
             if "unknown worker operation" in failure.lower():
                 log.error(
@@ -966,6 +978,40 @@ async def run_worker(
             await terminate_process(process)
 
             job.processes.discard(process)
+
+
+def mark_blocked(reason):
+    global BLOCKED_UNTIL
+    global BLOCKED_REASON
+
+    cooldown = max(0, int(getattr(config, "YT_BLOCK_COOLDOWN", 600) or 0))
+
+    if not cooldown:
+        return
+
+    BLOCKED_UNTIL = time.monotonic() + cooldown
+    BLOCKED_REASON = reason
+
+    log.error(
+        "YouTube is blocking this server's IP (HTTP 429 / 403). New links are answered "
+        "without contacting YouTube for %d s. Fix: set YTDLP_PROXY to a residential / "
+        "mobile proxy and redeploy.",
+        cooldown,
+    )
+
+
+def blocked_notice():
+    """Text for a new link while the IP block pause is active, else None."""
+    remaining = BLOCKED_UNTIL - time.monotonic()
+
+    if remaining <= 0:
+        return None
+
+    return (
+        "⚠️ YouTube is currently blocking this bot's server, so downloads are paused.\n\n"
+        + (BLOCKED_REASON or "YouTube answered HTTP 429 / 403.")
+        + f"\n\nPlease try again in about {max(1, math.ceil(remaining / 60))} min."
+    )
 
 
 async def run_command(job, *arguments, timeout=None):
@@ -2830,6 +2876,15 @@ async def receive_url(client, message):
             user.username,
         )
 
+    notice = blocked_notice()
+
+    if notice and user.id not in config.ADMIN_IDS:
+        return await message.reply_text(
+            notice,
+            parse_mode=ParseMode.DISABLED,
+            disable_web_page_preview=True,
+        )
+
     raw_url = match.group(0).rstrip(
         ".,)!]}>"
     )
@@ -3257,6 +3312,14 @@ def register_youtube(bot):
         ),
         group=20,
     )
+
+    if not str(getattr(config, "YTDLP_PROXY", "") or "").strip():
+        log.warning(
+            "YTDLP_PROXY is not set: yt-dlp connects to YouTube from this server's own IP. "
+            "Datacenter IPs (Render, Koyeb, Heroku ...) are often blocked by YouTube "
+            "(HTTP 429 / 403, 'Only images are available'). Set YTDLP_PROXY to a "
+            "residential or mobile proxy if downloads fail."
+        )
 
     log.info(
         "YouTube handler registered: "
