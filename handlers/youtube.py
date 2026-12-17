@@ -3313,7 +3313,10 @@ def register_youtube(bot):
         group=20,
     )
 
-    if not str(getattr(config, "YTDLP_PROXY", "") or "").strip():
+    if (
+        not str(getattr(config, "YTDLP_PROXY", "") or "").strip()
+        and getattr(config, "WARP_PROXY", "off") == "off"
+    ):
         log.warning(
             "YTDLP_PROXY is not set: yt-dlp connects to YouTube from this server's own IP. "
             "Datacenter IPs (Render, Koyeb, Heroku ...) are often blocked by YouTube "
