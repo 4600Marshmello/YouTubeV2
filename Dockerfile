@@ -1,27 +1,111 @@
-# Node 22 LTS binary, copied from the official image. Debian's apt "nodejs" is too old
-# (yt-dlp needs Node >= 22 or Deno >= 2.3 to solve YouTube's signature/"n" challenge).
-FROM node:22-slim AS node
+# ============================================================
+# YouTubeV2 Telegram Downloader Bot
+# Python 3.11 + Node.js 22 + FFmpeg + yt-dlp EJS
+# ============================================================
 
-FROM python:3.11-slim
+FROM node:22-bookworm-slim AS node_runtime
 
-# ffmpeg: audio/video muxing and re-encoding.
-# ca-certificates: needed for yt-dlp to fetch the remote solver script over TLS.
-# (nodejs is NOT installed from apt any more - see the COPY below.)
-RUN apt-get update && \
-    apt-get install -y --no-install-recommends ffmpeg ca-certificates && \
-    rm -rf /var/lib/apt/lists/*
+FROM python:3.11-slim-bookworm
 
-# JS runtime for yt-dlp (Node 22). /usr/local/bin comes first on PATH.
-COPY --from=node /usr/local/bin/node /usr/local/bin/node
-RUN node --version
+# ------------------------------------------------------------
+# Python environment
+# ------------------------------------------------------------
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
+
+# ------------------------------------------------------------
+# System dependencies
+# ------------------------------------------------------------
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ffmpeg \
+        ca-certificates \
+        libstdc++6 \
+        libatomic1 \
+        gcc \
+        libc6-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+# ------------------------------------------------------------
+# JavaScript runtime for yt-dlp
+# ------------------------------------------------------------
+
+COPY --from=node_runtime /usr/local/bin/node /usr/local/bin/node
+
+# Verify Node.js installation and minimum version
+RUN node --version \
+    && node -e "if (Number(process.versions.node.split('.')[0]) < 22) process.exit(1)"
+
+# Verify FFmpeg and FFprobe
+RUN ffmpeg -version \
+    && ffprobe -version
+
+# ------------------------------------------------------------
+# Application directory
+# ------------------------------------------------------------
 
 WORKDIR /app
 
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+# ------------------------------------------------------------
+# Python dependencies
+# ------------------------------------------------------------
 
-COPY . .
+COPY requirements.txt /app/requirements.txt
 
-RUN mkdir -p downloads thumbnails
+RUN python -m pip install --upgrade pip setuptools wheel \
+    && python -m pip install --no-cache-dir \
+        -r /app/requirements.txt \
+    && python -m pip check
 
-CMD ["python", "bot.py"]
+# ------------------------------------------------------------
+# Verify YouTube downloader dependencies
+# ------------------------------------------------------------
+
+RUN python -c "from importlib.metadata import version; \
+print('yt-dlp version:', version('yt-dlp')); \
+print('yt-dlp-ejs version:', version('yt-dlp-ejs'))"
+
+RUN python -c "import yt_dlp; import yt_dlp_ejs; \
+print('YouTube downloader dependencies loaded successfully')"
+
+RUN python -m yt_dlp --version
+
+# ------------------------------------------------------------
+# Application source
+# ------------------------------------------------------------
+
+COPY . /app
+
+# ------------------------------------------------------------
+# Required directories
+# ------------------------------------------------------------
+
+RUN mkdir -p \
+    /app/downloads \
+    /app/thumbnails
+
+# ------------------------------------------------------------
+# Validate Python source syntax
+# ------------------------------------------------------------
+
+RUN python -m compileall -q \
+    /app/bot.py \
+    /app/handlers \
+    /app/services \
+    /app/controls
+
+# ------------------------------------------------------------
+# Health server
+# ------------------------------------------------------------
+
+EXPOSE 8080
+
+# ------------------------------------------------------------
+# Start Telegram bot
+# ------------------------------------------------------------
+
+CMD ["python", "-u", "bot.py"]
