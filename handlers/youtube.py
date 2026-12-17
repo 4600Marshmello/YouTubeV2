@@ -921,6 +921,21 @@ async def run_worker(
         job.check()
 
         if failure:
+            if "unknown worker operation" in failure.lower():
+                log.error(
+                    "Task %s: handlers/yt_worker.py on the server is an old version "
+                    "that does not support the '%s' operation. Deploy the updated "
+                    "handlers/yt_worker.py and services/variables.py together with "
+                    "handlers/youtube.py.",
+                    job.key,
+                    operation,
+                )
+
+                raise TaskError(
+                    "The server is running an outdated download worker "
+                    "(handlers/yt_worker.py). Deploy the updated file and restart."
+                )
+
             raise TaskError(failure)
 
         if return_code != 0:
