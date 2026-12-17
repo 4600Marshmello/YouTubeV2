@@ -50,10 +50,13 @@ START_TEXT = sc(
 
 HELP_TEXT = sc(
     "How to use me:\n\n"
-    "1. Send a YouTube video link.\n"
-    "2. Tap File, Video or Audio.\n"
-    "3. Pick the quality / format (video: 360p up to 4K, audio: MP3 or M4A).\n"
-    "4. Wait while I download and upload it to you.\n\n"
+    "1. Send a YouTube link: a video, a Shorts, a playlist or a channel.\n"
+    "2. Choose Video or Audio (and This video / Whole playlist for playlist links).\n"
+    "3. Pick the quality - every quality the video offers is listed, up to 4K and 8K - "
+    "and the format: MP4 / MKV / WebM and the codec for video, Original / M4A / Opus / MP3 "
+    "and the bitrate for audio.\n"
+    "4. Choose to receive it as a streamable video / audio or as a file, then tap Download.\n"
+    "5. Files above Telegram's limit are sent in playable parts. Stop a task with /c_<id>.\n\n"
     "Commands:\n"
     "/start — welcome message\n"
     "/help — this message\n"
