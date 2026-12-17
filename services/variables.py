@@ -165,6 +165,21 @@ UPLOAD_RETRIES = max(1, min(10, _get_int("UPLOAD_RETRIES", 3)))
 # YTDLP_PROXIES is read too (same format). Export the cookies from a browser using the same proxy.
 YTDLP_PROXY = (os.environ.get("YTDLP_PROXIES") or os.environ.get("YTDLP_PROXY") or "").strip()
 
+# Free Cloudflare WARP exit IP (wgcf + wireproxy, installed by the Dockerfile; no root needed).
+#   auto = use WARP only when YTDLP_PROXY is empty  [default]
+#   on   = always start WARP and try it after the YTDLP_PROXY proxies
+#   off  = never use WARP
+WARP_PROXY = (os.environ.get("WARP_PROXY", "auto").strip().lower() or "auto")
+if WARP_PROXY in ("1", "true", "yes", "y"):
+    WARP_PROXY = "on"
+elif WARP_PROXY in ("0", "false", "no", "n"):
+    WARP_PROXY = "off"
+elif WARP_PROXY not in ("auto", "on", "off"):
+    WARP_PROXY = "auto"
+# Local SOCKS5 port of the WARP tunnel, and an optional fixed WARP endpoint (host:port).
+WARP_SOCKS_PORT = max(1024, min(65535, _get_int("WARP_SOCKS_PORT", 40000)))
+WARP_ENDPOINT = os.environ.get("WARP_ENDPOINT", "").strip()
+
 # After YouTube answers "this IP is blocked", new links are answered with an explanation for this
 # many seconds without contacting YouTube (more requests keep the block going). Admins
 # (ADMIN_IDS) can still test links during the pause. 0 = no pause.

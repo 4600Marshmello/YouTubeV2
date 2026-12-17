@@ -222,6 +222,24 @@ class Database:
         await self._db.settings.delete_one({"_id": self._cookies_id(platform)})
 
 
+    # ── small named text values (e.g. the Cloudflare WARP account) ───────
+    async def load_blob(self, name: str) -> str | None:
+        if not self.enabled:
+            return None
+        doc = await self._db.settings.find_one({"_id": f"blob_{name}"})
+        return (doc or {}).get("content") or None
+
+    async def save_blob(self, name: str, content: str) -> None:
+        if not self.enabled:
+            return
+        _id = f"blob_{name}"
+        await self._db.settings.replace_one(
+            {"_id": _id},
+            {"_id": _id, "content": content, "updated": time.time()},
+            upsert=True,
+        )
+
+
 db = Database(config.MONGO_URI, config.DB_NAME)
 
 
