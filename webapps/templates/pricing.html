@@ -1,0 +1,133 @@
+{% extends "base.html" %}
+{% block content %}
+
+<section class="hero">
+  <div class="wrap">
+    <p class="eyebrow">Premium access</p>
+    <h1>Simple plans. <span class="grad">No account needed.</span></h1>
+    <p class="lead">Pick a plan, place the order, and an admin activates it on your Telegram account.
+      Skip the join-channel check and keep using the bot during maintenance.</p>
+  </div>
+</section>
+
+<div class="wrap">
+
+  {% if flash %}
+  <div class="notice {{ flash.kind }}" role="status" id="status">{{ flash.text }}</div>
+  {% endif %}
+
+  {% if link_state == 'ok' %}
+  <section class="card me" aria-labelledby="me-title" id="me">
+    <div class="me-head">
+      <h2 id="me-title">Your plan</h2>
+      <span class="chip">Telegram ID {{ user.uid }}</span>
+    </div>
+    {% if user.admin %}
+      <p class="me-main"><strong>Admin</strong> - full access, no plan needed.</p>
+    {% elif user.active %}
+      <p class="me-main"><strong>{{ user.plan_name }}</strong> is active - <strong>{{ user.left }}</strong> left</p>
+      <p class="muted">Until {{ user.until }}. Buying again adds the new time on top of what is left.</p>
+    {% else %}
+      <p class="me-main">No active plan yet.</p>
+      <p class="muted">Choose one below to get started.</p>
+    {% endif %}
+
+    {% if orders %}
+    <h3 class="sub">Your orders</h3>
+    <ul class="orders">
+      {% for o in orders %}
+      <li class="{% if o.highlight %}hl{% endif %}">
+        <span class="o-main"><strong>{{ o.plan }}</strong> <span class="muted">{{ o.price }}</span></span>
+        <span class="o-meta"><span class="state {{ o.status }}">{{ o.status_text }}</span>
+          <span class="muted">{{ o.id }} - {{ o.date }}</span></span>
+      </li>
+      {% endfor %}
+    </ul>
+    {% endif %}
+  </section>
+  {% else %}
+  <section class="card lock" aria-labelledby="lock-title">
+    <h2 id="lock-title">{% if link_state == 'missing' %}Open this page from the bot{% else %}This link is not valid any more{% endif %}</h2>
+    <p>
+      {% if link_state == 'missing' %}
+      You are looking at the public plans. To buy a plan or see your own, send <strong>/plans</strong> to the bot
+      and tap the button - that opens this page with your Telegram ID attached securely.
+      {% elif link_state == 'expired' %}
+      Links stay valid for {{ link_ttl_hours }} hours. Send <strong>/plans</strong> to the bot to get a fresh one.
+      {% else %}
+      The link could not be verified. Send <strong>/plans</strong> to the bot to get a new one.
+      {% endif %}
+    </p>
+  </section>
+  {% endif %}
+
+</div>
+
+<section class="plans-sec" aria-labelledby="plans-title" id="plans">
+  <div class="wrap">
+    <h2 id="plans-title" class="sec-title">Choose your plan</h2>
+
+    {% if plans %}
+    <div class="grid">
+      {% for p in plans %}
+      <article class="plan{% if p.featured %} featured{% endif %}" aria-labelledby="plan-{{ p.id }}">
+        {% if p.badge %}<span class="badge">{{ p.badge }}</span>{% endif %}
+        {% if p.example %}<span class="example">Example</span>{% endif %}
+        <h3 id="plan-{{ p.id }}">{{ p.name }}</h3>
+        <p class="price"><span class="amount">{{ p.price_text }}</span><span class="per">/ {{ p.duration_text }}</span></p>
+        {% if p.features %}
+        <ul class="features">
+          {% for f in p.features %}<li>{{ f }}</li>{% endfor %}
+        </ul>
+        {% endif %}
+        {% if link_state == 'ok' %}
+        <form method="post" action="/pricing/order" class="buy">
+          <input type="hidden" name="plan_id" value="{{ p.id }}">
+          <input type="hidden" name="uid" value="{{ link.uid }}">
+          <input type="hidden" name="exp" value="{{ link.exp }}">
+          <input type="hidden" name="sig" value="{{ link.sig }}">
+          <input type="hidden" name="csrf" value="{{ csrf }}">
+          <button type="submit" class="btn{% if p.featured %} primary{% endif %}">{{ buy_label }}</button>
+        </form>
+        {% else %}
+        <button type="button" class="btn" disabled>Open from the bot to buy</button>
+        {% endif %}
+      </article>
+      {% endfor %}
+    </div>
+    {% else %}
+    <div class="card empty"><p>The plans are being prepared. Please check back soon.</p></div>
+    {% endif %}
+  </div>
+</section>
+
+<section class="steps" aria-labelledby="how-title">
+  <div class="wrap">
+    <h2 id="how-title" class="sec-title">How it works</h2>
+    <ol class="steps-list">
+      <li><span class="n">1</span><div><h3>Open from the bot</h3><p>Send /plans and tap the button. Your Telegram ID is attached by a signed link - no signup, no password.</p></div></li>
+      <li><span class="n">2</span><div><h3>Choose a plan</h3><p>Place your order. It is saved under your Telegram ID.</p></div></li>
+      <li><span class="n">3</span><div><h3>Get activated</h3><p>An admin reviews the order and activates your plan. The bot messages you as soon as it is done.</p></div></li>
+    </ol>
+  </div>
+</section>
+
+<section class="faq" aria-labelledby="faq-title">
+  <div class="wrap">
+    <h2 id="faq-title" class="sec-title">Questions</h2>
+    <details><summary>Do I need to create an account?</summary>
+      <p>No. You are recognised by your Telegram ID, which the bot puts into the link it gives you. Nothing else is asked.</p></details>
+    <details><summary>How do I pay?</summary>
+      <p>Online payment is not available yet. After you place an order, an admin reviews it and activates your plan.</p></details>
+    <details><summary>What do I get with a plan?</summary>
+      <p>Premium users skip the join-channel check and can still use the bot while it is in maintenance mode.</p></details>
+    <details><summary>What happens when I buy again?</summary>
+      <p>The new time is added on top of what you have left, so nothing is lost.</p></details>
+    <details><summary>Why does my link expire?</summary>
+      <p>Links are valid for {{ link_ttl_hours }} hours so a shared or old link cannot be used to buy in your name. Send /plans again for a new one.</p></details>
+    <details><summary>Which price do I pay?</summary>
+      <p>The price shown when you place the order. It is saved with the order, even if the plan changes later.</p></details>
+  </div>
+</section>
+
+{% endblock %}
