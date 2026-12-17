@@ -30,6 +30,10 @@ ROOT = None
 COOKIE_FILE = None
 NODE_PATH = None
 
+# Proxy used by the current attempt ("" = direct connection) and its position in proxy_list().
+ACTIVE_PROXY = ""
+PROXY_INDEX = 0
+
 STAGE = "Initialization"
 LAST_PROGRESS = 0.0
 
@@ -901,48 +905,153 @@ def _network_failure(text):
     return _has_marker(text, _NETWORK_MARKERS) and not _has_marker(text, _FATAL_MARKERS)
 
 
+def proxy_list():
+    """YTDLP_PROXIES or YTDLP_PROXY, several proxies separated by commas / spaces / new lines.
+    They are tried one after the other when YouTube blocks one (HTTP 429 / 403)."""
+    raw = (
+        environment_value("YTDLP_PROXIES")
+        or environment_value("YTDLP_PROXY")
+        or str(getattr(config, "YTDLP_PROXY", "") or "")
+    )
+
+    items = [
+        item.strip()
+        for item in re.split(r"[,\s]+", raw)
+        if item.strip()
+    ]
+
+    return items or [""]
+
+
+def proxy_order():
+    """Proxy indexes to try: the one that worked for the menu first, then the others."""
+    proxies = proxy_list()
+
+    preferred = JOB.get("proxy_index")
+
+    order = list(range(len(proxies)))
+
+    if isinstance(preferred, int) and 0 <= preferred < len(proxies):
+        order.remove(preferred)
+        order.insert(0, preferred)
+
+    return proxies, order
+
+
+def use_proxy(proxies, index):
+    global ACTIVE_PROXY
+    global PROXY_INDEX
+
+    PROXY_INDEX = index
+    ACTIVE_PROXY = proxies[index]
+
+    if len(proxies) > 1:
+        diagnostic(f"Using proxy {index + 1} of {len(proxies)}.")
+
+
+def ip_blocked():
+    """True when YouTube answered this attempt with HTTP 429 / 403 (the server IP is blocked)."""
+    text = " ".join(DIAGNOSTIC_WARNINGS + DIAGNOSTIC_ERRORS).lower()
+
+    return (
+        "http error 429" in text
+        or "too many requests" in text
+        or "http error 403" in text
+        or "403: forbidden" in text
+    )
+
+
+def blocked_message(failures):
+    if not ip_blocked():
+        return (
+            "YouTube returned no usable player formats with any client set ("
+            + " | ".join(failures[-4:])
+            + "). This commonly occurs when the server IP is blocked or a PO token is required."
+        )
+
+    proxies = [item for item in proxy_list() if item]
+
+    if proxies:
+        return (
+            "YouTube is blocking every configured proxy (HTTP 429 / 403 on every player "
+            "client). Use residential or mobile proxies in YTDLP_PROXY, and export fresh "
+            "cookies from a browser that uses the same proxy."
+        )
+
+    return (
+        "YouTube is blocking this server's IP address (HTTP 429 / 403 on every player "
+        "client). Datacenter IPs (Render, Koyeb, Heroku ...) are often blocked. Set "
+        "YTDLP_PROXY to a residential or mobile proxy (http://user:pass@host:port; several "
+        "separated by commas are tried in turn) and export fresh cookies from a browser "
+        "that uses the same proxy."
+    )
+
+
 def client_candidates():
-    """Player-client sets tried in order until one returns usable formats.
+    """(player clients, use cookies) tried in order until one returns usable formats.
 
     A single fixed client fails with "no usable player formats" whenever YouTube
     decides that client needs a PO token, so several sets are tried before giving up.
+    yt-dlp silently skips clients that cannot use cookies (android_vr, tv_simply ...)
+    while a cookie file is loaded, so those are tried again WITHOUT cookies - from a
+    flagged server IP they are often the only clients that still return formats.
     The set that worked while the menu was built (JOB["clients"]) is tried first."""
     order = []
 
     preferred = JOB.get("clients")
 
     if isinstance(preferred, list):
-        order.append([str(item) for item in preferred if str(item).strip()])
+        order.append((
+            [str(item) for item in preferred if str(item).strip()],
+            bool(JOB.get("use_cookies", True)),
+        ))
 
     configured = _configured_clients()
 
     if configured:
-        order.append(configured)
+        order.append((configured, True))
+        order.append((configured, False))
 
     if environment_value("YTDLP_PO_TOKEN"):
         # A configured PO token is bound to one client (mweb.gvs by default): try that one early.
         token_client = (
             environment_value("YTDLP_PO_TOKEN_TYPE") or "mweb.gvs"
         ).split(".")[0]
-        order.append([token_client])
+        order.append(([token_client], True))
 
     # yt-dlp's own defaults first, then clients that usually work without a PO token.
     order.extend([
-        [],
-        ["tv"],
-        ["web_safari"],
-        ["android_vr"],
-        ["tv_simply"],
-        ["mweb"],
+        ([], True),
+        ([], False),
+        (["android_vr"], False),
+        (["tv"], True),
+        (["tv_simply"], False),
+        (["web_safari"], True),
+        (["web_embedded"], False),
+        (["mweb"], True),
     ])
 
     unique = []
 
-    for clients in order:
-        if clients not in unique:
-            unique.append(clients)
+    for clients, cookies in order:
+        entry = (clients, bool(cookies and COOKIE_FILE))
+
+        if entry not in unique:
+            unique.append(entry)
 
     return unique
+
+
+def candidate_label(clients, cookies):
+    label = ",".join(clients) if clients else "yt-dlp default"
+
+    if COOKIE_FILE and not cookies:
+        label += " (no cookies)"
+
+    if len(proxy_list()) > 1:
+        label += f" [proxy {PROXY_INDEX + 1}]"
+
+    return label
 
 
 def build_extractor_args(clients=None, dashy=False):
@@ -989,7 +1098,7 @@ def _backoff(attempt):
     )
 
 
-def get_options(clients=None, parallel=True):
+def get_options(clients=None, parallel=True, use_cookies=True, quick=False):
     cache_directory = ROOT / "yt_cache"
 
     cache_directory.mkdir(
@@ -1044,7 +1153,7 @@ def get_options(clients=None, parallel=True):
 
         "retries": retries,
         "fragment_retries": retries,
-        "extractor_retries": min(3, retries),
+        "extractor_retries": 1 if quick else min(3, retries),
         "file_access_retries": 3,
         "retry_sleep_functions": {
             "http": _backoff,
@@ -1080,7 +1189,7 @@ def get_options(clients=None, parallel=True):
         + (" (ranged DASH fragments)" if dashy else " (single connection, chunked)")
     )
 
-    if COOKIE_FILE:
+    if COOKIE_FILE and use_cookies:
         options["cookiefile"] = str(COOKIE_FILE)
 
     if NODE_PATH:
@@ -1090,12 +1199,8 @@ def get_options(clients=None, parallel=True):
             },
         }
 
-    proxy = environment_value(
-        "YTDLP_PROXY"
-    )
-
-    if proxy:
-        options["proxy"] = proxy
+    if ACTIVE_PROXY:
+        options["proxy"] = ACTIVE_PROXY
 
         diagnostic(
             "yt-dlp proxy is enabled."
@@ -2207,7 +2312,7 @@ def _video_output(video, audio, video_path, audio_path):
     return output, quality, reencode
 
 
-def _download_with_clients(url, clients, parallel):
+def _download_with_clients(url, clients, parallel, cookies=True):
     global LAST_PROGRESS
 
     selected = []
@@ -2309,7 +2414,7 @@ def _download_with_clients(url, clients, parallel):
                 filename
             ).resolve()
 
-    options = get_options(clients, parallel)
+    options = get_options(clients, parallel, cookies)
 
     options.update(
         {
@@ -2448,34 +2553,49 @@ def _download_with_clients(url, clients, parallel):
     }
 
 
+def _cookie_less_retry(cookies):
+    """A cookie-less attempt failed while cookies exist: the cookie attempts decide, not this one."""
+    return bool(COOKIE_FILE) and not cookies
+
+
 def _download_any_client(url, parallel):
-    """Download with the first client set that works (see client_candidates)."""
+    """Download with the first proxy / client set that works (see client_candidates)."""
     failures = []
 
-    for clients in client_candidates():
-        label = ",".join(clients) if clients else "yt-dlp default"
+    proxies, order = proxy_order()
 
-        try:
-            return _download_with_clients(url, clients, parallel)
+    for index in order:
+        use_proxy(proxies, index)
 
-        except DownloadError as exc:
-            text = full_error_text(exc)
+        for clients, cookies in client_candidates():
+            label = candidate_label(clients, cookies)
 
-            if not _retryable_failure(text):
-                raise
-            failures.append(f"{label}: {classify_error(exc)}")
-            warning(f"Client set {label} got no usable formats, trying the next one.")
+            try:
+                result = _download_with_clients(url, clients, parallel, cookies)
 
-        except WorkerError as exc:
-            if not _retryable_failure(str(exc)):
-                raise
-            failures.append(f"{label}: {exc}")
-            warning(f"Client set {label} got no usable formats, trying the next one.")
+                result["proxy_index"] = PROXY_INDEX
+
+                return result
+
+            except DownloadError as exc:
+                text = full_error_text(exc)
+
+                if not _retryable_failure(text) and not _cookie_less_retry(cookies):
+                    raise
+                failures.append(f"{label}: {classify_error(exc)}")
+                warning(f"Client set {label} got no usable formats, trying the next one.")
+
+            except WorkerError as exc:
+                if not _retryable_failure(str(exc)) and not _cookie_less_retry(cookies):
+                    raise
+                failures.append(f"{label}: {exc}")
+                warning(f"Client set {label} got no usable formats, trying the next one.")
+
+        if index != order[-1]:
+            warning("Every client failed through this connection, trying the next proxy.")
 
     raise WorkerError(
-        "YouTube returned no usable player formats with any client set ("
-        + " | ".join(failures[-4:])
-        + "). This commonly occurs when the server IP is blocked or a PO token is required."
+        blocked_message(failures)
     )
 
 
@@ -2642,7 +2762,8 @@ def probe_media(url):
     """Formats of one video for the quality menu.
 
     yt-dlp's default client set is tried first; when it only returns a low-quality stream
-    (the "single 360p" case) the next client sets are tried and the richest result is kept."""
+    (the "single 360p" case) the next client sets are tried and the richest result is kept.
+    When every client fails through one connection, the next proxy (YTDLP_PROXY list) is used."""
     best = None
     failures = []
 
@@ -2655,66 +2776,80 @@ def probe_media(url):
                 key=lambda fmt: positive_number(fmt.get("tbr")),
             )
 
-    for clients in client_candidates():
-        label = ",".join(clients) if clients else "yt-dlp default"
+    proxies, order = proxy_order()
 
-        options = get_options(clients, parallel=False)
+    for index in order:
+        use_proxy(proxies, index)
 
-        options.update(
-            {
-                "skip_download": True,
-                "format": probe_selector,
-                "ignore_no_formats_error": True,
-            }
-        )
+        for clients, cookies in client_candidates():
+            label = candidate_label(clients, cookies)
 
-        set_stage("YouTube format discovery")
+            options = get_options(clients, parallel=False, use_cookies=cookies, quick=True)
 
-        try:
-            with yt_dlp.YoutubeDL(options) as ydl:
-                info = ydl.extract_info(
-                    url,
-                    download=False,
-                )
+            options.update(
+                {
+                    "skip_download": True,
+                    "format": probe_selector,
+                    "ignore_no_formats_error": True,
+                }
+            )
 
-        except DownloadError as exc:
-            text = full_error_text(exc)
+            set_stage("YouTube format discovery")
 
-            if not _retryable_failure(text):
-                raise
+            try:
+                with yt_dlp.YoutubeDL(options) as ydl:
+                    info = ydl.extract_info(
+                        url,
+                        download=False,
+                    )
 
-            failures.append(f"{label}: {classify_error(exc)}")
-            warning(f"Client set {label} returned no formats, trying the next one.")
-            continue
+            except DownloadError as exc:
+                text = full_error_text(exc)
 
-        if not info:
-            continue
+                if not _retryable_failure(text) and not _cookie_less_retry(cookies):
+                    raise
 
-        summary = summarize_video(info, clients, url)
+                failures.append(f"{label}: {classify_error(exc)}")
+                warning(f"Client set {label} returned no formats, trying the next one.")
+                continue
 
-        if summary["is_live"]:
-            return summary
+            if not info:
+                continue
 
-        if not summary["heights"] and not summary["audio_size"] and not usable_formats(info.get("formats")):
-            failures.append(f"{label}: no usable formats")
-            continue
+            summary = summarize_video(info, clients, url)
 
-        if best is None or summary["max_height"] > best["max_height"]:
-            best = summary
+            summary["use_cookies"] = bool(cookies and COOKIE_FILE)
+            summary["proxy_index"] = PROXY_INDEX
 
-        if best["max_height"] > 360:
+            if summary["is_live"]:
+                return summary
+
+            if not summary["heights"] and not summary["audio_size"] and not usable_formats(info.get("formats")):
+                failures.append(f"{label}: no usable formats")
+                warning(f"Client set {label} returned no formats, trying the next one.")
+                continue
+
+            if best is None or summary["max_height"] > best["max_height"]:
+                best = summary
+
+            if best["max_height"] > 360:
+                break
+
+        if best is not None:
             break
+
+        if index != order[-1]:
+            warning("Every client failed through this connection, trying the next proxy.")
 
     if best is None:
         raise WorkerError(
-            "YouTube returned no usable player formats with any client set ("
-            + " | ".join(failures[-4:])
-            + "). This commonly occurs when the server IP is blocked or a PO token is required."
+            blocked_message(failures)
         )
 
     diagnostic(
         "Qualities offered: "
         + ", ".join(f"{item['height']}p" for item in best["heights"])
+        + f" (client: {candidate_label(best['clients'], best['use_cookies'])})"
     )
 
     return best
@@ -2745,11 +2880,39 @@ def playlist_entries(url):
 
     set_stage("YouTube playlist extraction")
 
-    with yt_dlp.YoutubeDL(options) as ydl:
-        info = ydl.extract_info(
-            url,
-            download=False,
-        )
+    proxies, order = proxy_order()
+
+    info = None
+
+    for index in order:
+        use_proxy(proxies, index)
+
+        if ACTIVE_PROXY:
+            options["proxy"] = ACTIVE_PROXY
+
+        else:
+            options.pop("proxy", None)
+
+        try:
+            with yt_dlp.YoutubeDL(options) as ydl:
+                info = ydl.extract_info(
+                    url,
+                    download=False,
+                )
+
+            break
+
+        except DownloadError as exc:
+            text = full_error_text(exc).lower()
+
+            if index == order[-1] or not (
+                "429" in text
+                or "403" in text
+                or _network_failure(text)
+            ):
+                raise
+
+            warning("Playlist extraction failed through this connection, trying the next proxy.")
 
     if not info:
         raise WorkerError(
@@ -2849,6 +3012,13 @@ def main():
         verify_dependencies()
 
         COOKIE_FILE = prepare_cookies()
+
+        proxies = proxy_list()
+
+        use_proxy(proxies, proxy_order()[1][0])
+
+        if not ACTIVE_PROXY:
+            diagnostic("No YTDLP_PROXY configured - connecting to YouTube directly.")
 
         operation = JOB.get(
             "operation"
