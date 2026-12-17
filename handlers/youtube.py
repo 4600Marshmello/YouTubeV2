@@ -38,6 +38,13 @@ from pyrogram.types import (
 )
 
 from services import variables as config
+from services.database import db
+from services.telegram import (
+    FORCE_SUB_STILL_NOT_JOINED,
+    enforce,
+    is_subscribed,
+    thumbnail_path,
+)
 
 
 log = logging.getLogger(__name__)
@@ -59,13 +66,20 @@ SLOTS = asyncio.Semaphore(
     max(1, config.MAX_CONCURRENT_DOWNLOADS)
 )
 
+# Reading the formats of a link (the quality menu) does not take a download slot.
+PROBE_SLOTS = asyncio.Semaphore(
+    max(2, config.MAX_CONCURRENT_DOWNLOADS * 2)
+)
+
+PROBE_TIMEOUT = 240
+
 JOBS = {}
 ACTIVE = set()
 TASKS = set()
 
 YOUTUBE_RE = re.compile(
     r"https?://(?:(?:www|m|music)\.)?"
-    r"(?:youtube\.com|youtu\.be)/[^\s<>]+",
+    r"(?:youtube\.com|youtu\.be|youtube-nocookie\.com)/[^\s<>]+",
     re.I,
 )
 
@@ -74,34 +88,82 @@ CANCEL_RE = re.compile(
     re.I,
 )
 
+OUTPUT_RE = re.compile(
+    r"media\.(?:mkv|mp4|webm|opus|m4a|mka|mp3)"
+)
+
 VIDEO_FORMATS = {
-    "auto": "Original / MKV",
-    "mkv": "MKV",
+    "auto": "Auto",
     "mp4": "MP4",
+    "mkv": "MKV",
     "webm": "WebM",
+}
+
+VIDEO_FORMAT_NAMES = {
+    "auto": "Auto (MP4, else MKV)",
+    "mp4": "MP4",
+    "mkv": "MKV",
+    "webm": "WebM",
+}
+
+VIDEO_CODECS = {
+    "auto": "Best",
+    "h264": "H.264",
+    "vp9": "VP9",
+    "av1": "AV1",
 }
 
 AUDIO_FORMATS = {
     "auto": "Original",
     "m4a": "M4A / AAC",
     "opus": "Opus",
-}
-
-VIDEO_QUALITY = {
-    "0": "Best available",
-    "4320": "8K minimum",
-    "2160": "4K minimum",
-    "1440": "2K minimum",
-    "1080": "1080p minimum",
-    "720": "720p minimum",
+    "mp3": "MP3",
 }
 
 AUDIO_QUALITY = {
-    "0": "Best available",
-    "128": "128 kbps minimum",
-    "160": "160 kbps minimum",
-    "192": "192 kbps minimum",
-    "256": "256 kbps minimum",
+    "0": "Best",
+    "128": "128 kbps",
+    "160": "160 kbps",
+    "192": "192 kbps",
+    "256": "256 kbps",
+    "320": "320 kbps",
+}
+
+# Worker stages shown as the "Status" line of the progress message.
+WORKER_PHASES = {
+    "YouTube video extraction": "Reading formats",
+    "Media download": "Download",
+    "Thumbnail": "Thumbnail",
+    "FFmpeg stream merging": "Merging",
+    "H.264 re-encoding": "Re-encoding (H.264)",
+    "MP3 conversion": "Converting (MP3)",
+    "M4A conversion": "Converting (M4A)",
+    "Opus conversion": "Converting (Opus)",
+    "Audio extraction": "Extracting audio",
+    "Output verification": "Verifying",
+}
+
+# Quality buttons for playlists: an upper limit applied to every video.
+PLAYLIST_TIERS = (
+    4320,
+    2160,
+    1440,
+    1080,
+    720,
+    480,
+    360,
+    240,
+    144,
+)
+
+VIDEO_SEND = {
+    "video": "Video (streamable)",
+    "document": "File",
+}
+
+AUDIO_SEND = {
+    "audio": "Audio",
+    "document": "File",
 }
 
 
@@ -251,6 +313,43 @@ def track_task(coro):
     return task
 
 
+def height_label(height, fps=0):
+    height = int(height or 0)
+
+    if height <= 0:
+        return "Best"
+
+    text = f"{height}p"
+
+    if fps and int(fps) > 30:
+        text += str(int(fps))
+
+    if height >= 4320:
+        return "8K " + text
+
+    if height >= 2160:
+        return "4K " + text
+
+    if height >= 1440:
+        return "2K " + text
+
+    return text
+
+
+def upload_limits():
+    """(split size, hard Telegram limit) in bytes."""
+    premium = bool(config.ACCOUNT_IS_PREMIUM)
+
+    limit = min(
+        config.SPLIT_SIZE_MB,
+        3950 if premium else 1950,
+    ) * MIB
+
+    hard = (4000 if premium else 2000) * MIB
+
+    return limit, hard
+
+
 @dataclass
 class Meter:
     phase: str = "Download"
@@ -390,25 +489,44 @@ class Job:
 
     vf: str = "auto"
     af: str = "auto"
+    vc: str = "auto"
 
     vq: str = "0"
     aq: str = "0"
 
+    send_video: str = "video"
+    send_audio: str = "audio"
+
     playlist: bool = False
     has_playlist: bool = False
+    playlist_only: bool = False
 
+    ready: bool = False
     running: bool = False
     cancelled: bool = False
+
+    info: dict = None
+    entries: list = None
+    playlist_title: str = ""
+    playlist_total: int = 0
+
+    item_index: int = 0
+    total_items: int = 0
 
     message: object = None
     runner: object = None
     transfer: object = None
     reporter: object = None
-    process: object = None
+    probe_task: object = None
+
+    processes: set = field(default_factory=set)
+
+    user_thumb: object = None
 
     current_url: str = ""
 
     meter: Meter = field(default_factory=Meter)
+    next_meter: object = None
 
     edit_lock: asyncio.Lock = field(
         default_factory=asyncio.Lock
@@ -420,6 +538,10 @@ class Job:
     reporting: bool = False
 
     folder: object = None
+
+    @property
+    def process(self):
+        return next(iter(self.processes), None)
 
     def check(self):
         if self.cancelled:
@@ -470,16 +592,32 @@ class Job:
             snapshot["remaining"]
         )
 
-        return (
-            f"Task By {mention} ( #ID{self.key} ) {link}\n"
+        text = f"Task By {mention} ( #ID{self.key} ) {link}\n"
+
+        if self.total_items > 1:
+            text += f"┠ Item → {self.item_index}/{self.total_items}\n"
+
+        text += (
             f"┟ [{bar}] {percent:.2f}%\n"
             f"┠ Processed → {processed} of {total}\n"
             f"┠ Status → {self.meter.phase}\n"
             f"┠ Speed → {speed}/s\n"
             f"┠ Time → {elapsed} of {estimated} "
             f"( {remaining} )\n"
-            f"┖ Stop → /c_{self.key}"
         )
+
+        if self.next_meter is not None:
+            upcoming = self.next_meter.snapshot()
+
+            text += (
+                f"┠ Next → item {self.item_index + 1} "
+                f"{upcoming['percent']:.0f}% "
+                f"at {human_bytes(upcoming['speed'])}/s\n"
+            )
+
+        text += f"┖ Stop → /c_{self.key}"
+
+        return text
 
 
 async def edit_status(
@@ -633,8 +771,12 @@ async def run_worker(
     folder,
     url,
     operation,
+    meter=None,
+    extra=None,
 ):
     job.check()
+
+    meter = meter or job.meter
 
     payload = {
         "operation": operation,
@@ -643,8 +785,10 @@ async def run_worker(
         "mode": job.mode,
         "vf": job.vf,
         "af": job.af,
+        "vc": job.vc,
         "vq": job.vq,
         "aq": job.aq,
+        "max_item_mb": int(config.MAX_FILE_SIZE_MB or 0),
         "cookie_source": str(
             Path(
                 config.COOKIE_FILES["youtube"]
@@ -652,11 +796,14 @@ async def run_worker(
         ),
     }
 
+    if extra:
+        payload.update(extra)
+
     process_options = {
         "stdin": asyncio.subprocess.PIPE,
         "stdout": asyncio.subprocess.PIPE,
         "stderr": asyncio.subprocess.DEVNULL,
-        "limit": 1024 * 1024,
+        "limit": 16 * 1024 * 1024,
     }
 
     if os.name == "posix":
@@ -685,7 +832,7 @@ async def run_worker(
 
             raise
 
-        job.process = process
+        job.processes.add(process)
 
         job.check()
 
@@ -725,17 +872,25 @@ async def run_worker(
             event_type = event.get("event")
 
             if event_type == "progress":
-                job.meter.update(
+                meter.update(
                     event.get("done", 0),
                     event.get("total", 0),
                     event.get("speed", 0),
                 )
 
             elif event_type == "diagnostic":
+                message = event.get("message", "")
+
+                if message.startswith("Stage: "):
+                    phase = WORKER_PHASES.get(message[7:])
+
+                    if phase:
+                        meter.phase = phase
+
                 log.info(
                     "Task %s: %s",
                     job.key,
-                    event.get("message", ""),
+                    message,
                 )
 
             elif event_type == "warning":
@@ -792,8 +947,251 @@ async def run_worker(
         if process is not None:
             await terminate_process(process)
 
-        if job.process is process:
-            job.process = None
+            job.processes.discard(process)
+
+
+async def run_command(job, *arguments, timeout=None):
+    """Run ffmpeg / ffprobe for a job; killed together with the job on cancel."""
+    options = {
+        "stdout": asyncio.subprocess.PIPE,
+        "stderr": asyncio.subprocess.PIPE,
+    }
+
+    if os.name == "posix":
+        options["start_new_session"] = True
+
+    try:
+        process = await asyncio.create_subprocess_exec(
+            *arguments,
+            **options,
+        )
+
+    except FileNotFoundError:
+        return 127, b"", "executable not found"
+
+    job.processes.add(process)
+
+    try:
+        if timeout:
+            output, error = await asyncio.wait_for(
+                process.communicate(),
+                timeout,
+            )
+        else:
+            output, error = await process.communicate()
+
+        return (
+            process.returncode,
+            output or b"",
+            (error or b"").decode("utf-8", errors="ignore"),
+        )
+
+    except asyncio.TimeoutError:
+        return -1, b"", "timeout"
+
+    finally:
+        await terminate_process(process)
+
+        job.processes.discard(process)
+
+
+async def media_duration(job, path):
+    code, output, _ = await run_command(
+        job,
+        "ffprobe",
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration",
+        "-of",
+        "default=noprint_wrappers=1:nokey=1",
+        str(path),
+        timeout=120,
+    )
+
+    if code != 0:
+        return 0
+
+    try:
+        value = float(output.decode().strip() or 0)
+
+        return int(value) if math.isfinite(value) and value > 0 else 0
+
+    except ValueError:
+        return 0
+
+
+async def make_thumb(job, source, destination):
+    """Telegram-ready JPEG thumbnail (max 320 px, below 200 KB), or None."""
+    code, _, _ = await run_command(
+        job,
+        "ffmpeg",
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-i",
+        str(source),
+        "-vf",
+        "scale=320:320:force_original_aspect_ratio=decrease",
+        "-frames:v",
+        "1",
+        "-q:v",
+        "4",
+        str(destination),
+        timeout=60,
+    )
+
+    if (
+        code == 0
+        and destination.is_file()
+        and 0 < destination.stat().st_size <= 200 * 1024
+    ):
+        return destination
+
+    with contextlib.suppress(OSError):
+        destination.unlink(missing_ok=True)
+
+    return None
+
+
+async def user_thumbnail(client, job, root):
+    """The custom thumbnail from /usersettings, prepared for Telegram, or None."""
+    source = Path(
+        thumbnail_path(job.owner)
+    ).expanduser().resolve()
+
+    if not source.is_file():
+        file_id = None
+
+        with contextlib.suppress(Exception):
+            file_id = await db.get_thumbnail(job.owner)
+
+        if file_id:
+            with contextlib.suppress(Exception):
+                source.parent.mkdir(parents=True, exist_ok=True)
+
+                await client.download_media(
+                    file_id,
+                    file_name=str(source),
+                )
+
+    if not source.is_file():
+        return None
+
+    return await make_thumb(
+        job,
+        source,
+        root / "user_thumb.jpg",
+    )
+
+
+async def split_playable(job, path, size, limit, hard, duration):
+    """Cut a big video / audio into playable parts with ffmpeg (stream copy, at keyframes).
+    Returns the part paths, or None when that is not possible (then raw slices are sent)."""
+    if duration <= 0:
+        return None
+
+    suffix = path.suffix.lower()
+
+    if suffix not in (
+        ".mp4",
+        ".mkv",
+        ".webm",
+        ".m4a",
+        ".mp3",
+        ".opus",
+        ".mka",
+    ):
+        return None
+
+    if config.CHECK_DISK_SPACE:
+        free = shutil.disk_usage(path.parent).free
+
+        if free < size + config.DISK_MARGIN_MB * MIB:
+            return None
+
+    pieces = max(
+        2,
+        math.ceil(size / (limit * 0.9)),
+    )
+
+    segment = max(
+        5.0,
+        duration / pieces,
+    )
+
+    folder = path.parent / "split"
+
+    await remove_directory(folder)
+
+    folder.mkdir(mode=0o700)
+
+    arguments = [
+        "ffmpeg",
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-i",
+        str(path),
+        "-map",
+        "0",
+        "-c",
+        "copy",
+        "-f",
+        "segment",
+        "-segment_time",
+        f"{segment:.3f}",
+        "-reset_timestamps",
+        "1",
+    ]
+
+    if suffix in (".mp4", ".m4a"):
+        arguments.extend(
+            [
+                "-segment_format_options",
+                "movflags=+faststart",
+            ]
+        )
+
+    arguments.append(
+        str(folder / f"part%03d{suffix}")
+    )
+
+    job.meter.reset("Splitting")
+
+    code, _, error = await run_command(job, *arguments)
+
+    job.check()
+
+    parts = sorted(
+        folder.glob(f"part*{suffix}")
+    )
+
+    if (
+        code != 0
+        or len(parts) < 2
+        or any(
+            part.stat().st_size <= 0
+            or part.stat().st_size > hard
+            for part in parts
+        )
+    ):
+        if code != 0:
+            log.warning(
+                "Task %s: playable split failed: %s",
+                job.key,
+                error[-300:],
+            )
+
+        await remove_directory(folder)
+
+        return None
+
+    return parts
 
 
 async def prepare_part(
@@ -848,6 +1246,20 @@ async def prepare_part(
         raise
 
 
+async def call_send(method, **arguments):
+    """Telegram send_* call; works whether the library names the cover `thumb` or `thumbnail`."""
+    try:
+        return await method(**arguments)
+
+    except TypeError as exc:
+        if "thumb" in str(exc) and "thumb" in arguments:
+            arguments["thumbnail"] = arguments.pop("thumb")
+
+            return await method(**arguments)
+
+        raise
+
+
 async def send_part(
     client,
     job,
@@ -856,7 +1268,11 @@ async def send_part(
     caption,
     offset,
     total_size,
+    kind="document",
+    meta=None,
 ):
+    meta = dict(meta or {})
+
     async def progress(current, total):
         if job.cancelled:
             client.stop_transmission()
@@ -870,59 +1286,185 @@ async def send_part(
             total_size,
         )
 
-    try:
-        result = await client.send_document(
-            chat_id=job.chat,
-            document=str(path),
-            file_name=filename,
-            caption=caption,
-            parse_mode=ParseMode.DISABLED,
-            force_document=True,
-            progress=progress,
-        )
+    attempts = max(
+        1,
+        int(config.UPLOAD_RETRIES or 1),
+    ) + 1
 
+    attempt = 0
+    flood_waited = 0
+
+    while True:
         job.check()
 
-        if result is None:
-            raise TaskError(
-                "Telegram interrupted the upload."
+        attempt += 1
+
+        thumb = meta.get("thumb")
+
+        thumb = (
+            str(thumb)
+            if thumb and Path(thumb).is_file()
+            else None
+        )
+
+        try:
+            if kind == "video":
+                result = await call_send(
+                    client.send_video,
+                    chat_id=job.chat,
+                    video=str(path),
+                    file_name=filename,
+                    caption=caption,
+                    parse_mode=ParseMode.DISABLED,
+                    duration=int(meta.get("duration") or 0),
+                    width=int(meta.get("width") or 0),
+                    height=int(meta.get("height") or 0),
+                    thumb=thumb,
+                    supports_streaming=True,
+                    progress=progress,
+                )
+
+            elif kind == "audio":
+                result = await call_send(
+                    client.send_audio,
+                    chat_id=job.chat,
+                    audio=str(path),
+                    file_name=filename,
+                    caption=caption,
+                    parse_mode=ParseMode.DISABLED,
+                    duration=int(meta.get("duration") or 0),
+                    performer=(meta.get("performer") or None),
+                    title=(meta.get("title") or None),
+                    thumb=thumb,
+                    progress=progress,
+                )
+
+            else:
+                result = await call_send(
+                    client.send_document,
+                    chat_id=job.chat,
+                    document=str(path),
+                    file_name=filename,
+                    caption=caption,
+                    parse_mode=ParseMode.DISABLED,
+                    thumb=thumb,
+                    force_document=True,
+                    progress=progress,
+                )
+
+            job.check()
+
+            if result is None:
+                raise TaskError(
+                    "Telegram interrupted the upload."
+                )
+
+            return result
+
+        except FloodWait as exc:
+            wait = max(
+                1,
+                int(exc.value),
+            ) + 1
+
+            flood_waited += wait
+
+            if wait > 900 or flood_waited > 1800:
+                raise TaskError(
+                    "Telegram temporarily limited uploads. "
+                    f"Retry after {int(exc.value)} seconds."
+                ) from None
+
+            log.warning(
+                "Task %s: upload flood wait %ss",
+                job.key,
+                wait,
             )
 
-        return result
+            job.meter.phase = f"Upload (Telegram wait {wait}s)"
 
-    except FloodWait as exc:
-        raise TaskError(
-            "Telegram temporarily limited uploads. "
-            f"Retry after {int(exc.value)} seconds."
-        ) from None
+            await asyncio.sleep(wait)
 
-    except asyncio.CancelledError:
-        raise
+            job.meter.phase = "Upload"
 
-    except (TaskError, TaskStopped):
-        raise
+            attempt -= 1
 
-    except Exception as exc:
-        job.check()
+            continue
 
-        log.error(
-            "Task %s upload error: %s",
-            job.key,
-            type(exc).__name__,
+        except asyncio.CancelledError:
+            raise
+
+        except TaskStopped:
+            raise
+
+        except Exception as exc:
+            job.check()
+
+            log.error(
+                "Task %s upload error (try %s/%s): %s: %s",
+                job.key,
+                attempt,
+                attempts,
+                type(exc).__name__,
+                str(exc)[:300],
+            )
+
+            if attempt >= attempts:
+                if isinstance(exc, TaskError):
+                    raise
+
+                raise TaskError(
+                    "Telegram upload failed "
+                    f"({type(exc).__name__})."
+                ) from None
+
+            # A bad thumbnail or media attribute must not stop the upload:
+            # first drop the thumbnail, then fall back to a plain file.
+            if meta.get("thumb"):
+                meta["thumb"] = None
+
+            elif kind != "document":
+                kind = "document"
+
+            job.meter.update(
+                offset,
+                total_size,
+            )
+
+            await asyncio.sleep(
+                min(30, 3 * attempt)
+            )
+
+
+def make_caption(title, quality, converted, index=0, parts=0, playable=True):
+    caption = (
+        f"{title[:400]}\n\n"
+        f"Quality: {quality}\n"
+        + (
+            "Converted as requested"
+            if converted
+            else "Original streams • No re-encoding"
         )
+    )
 
-        raise TaskError(
-            "Telegram upload failed "
-            f"({type(exc).__name__})."
-        ) from None
+    if parts > 1:
+        caption += f"\nPart {index}/{parts}"
+
+        if not playable:
+            caption += (
+                "\nJoin all parts in numerical order "
+                "before playback."
+            )
+
+    return caption
 
 
 async def upload_file(
     client,
     job,
     path,
-    title,
-    quality,
+    result,
+    folder,
 ):
     job.check()
 
@@ -933,17 +1475,56 @@ async def upload_file(
             "The downloaded file is empty."
         )
 
-    limit = min(
-        config.SPLIT_SIZE_MB,
-        3950 if config.ACCOUNT_IS_PREMIUM else 1950,
-    ) * MIB
+    limit, hard = upload_limits()
 
-    parts = max(
-        1,
-        (size + limit - 1) // limit,
+    title = str(
+        result.get("title")
+        or "YouTube"
     )
 
+    quality = str(
+        result.get("quality")
+        or "Original"
+    )
+
+    converted = bool(result.get("converted"))
+
     base_name = safe_filename(title)
+
+    suffix = path.suffix.lower()
+
+    if job.mode == "video":
+        kind = (
+            "video"
+            if job.send_video == "video" and suffix == ".mp4"
+            else "document"
+        )
+
+    else:
+        kind = (
+            "audio"
+            if job.send_audio == "audio"
+            else "document"
+        )
+
+    thumb = job.user_thumb
+
+    name = str(result.get("thumbnail") or "")
+
+    if not thumb and name == "thumb.jpg":
+        candidate = folder / name
+
+        if candidate.is_file():
+            thumb = candidate
+
+    meta = {
+        "duration": int(result.get("duration") or 0),
+        "width": int(result.get("width") or 0),
+        "height": int(result.get("height") or 0),
+        "thumb": thumb,
+        "performer": str(result.get("uploader") or "")[:60],
+        "title": title[:60],
+    }
 
     job.meter.reset(
         "Upload",
@@ -958,7 +1539,98 @@ async def upload_file(
         job.progress_text(),
     )
 
-    for index in range(parts):
+    if size <= limit:
+        await send_part(
+            client,
+            job,
+            path,
+            base_name + suffix,
+            make_caption(title, quality, converted),
+            0,
+            size,
+            kind,
+            meta,
+        )
+
+        job.meter.update(
+            size,
+            size,
+        )
+
+        return
+
+    duration = meta["duration"] or await media_duration(job, path)
+
+    parts = await split_playable(
+        job,
+        path,
+        size,
+        limit,
+        hard,
+        duration,
+    )
+
+    if parts:
+        path.unlink(missing_ok=True)
+
+        total = sum(
+            part.stat().st_size
+            for part in parts
+        )
+
+        job.meter.reset(
+            "Upload",
+            total,
+        )
+
+        offset = 0
+
+        for index, part in enumerate(parts, start=1):
+            job.check()
+
+            part_size = part.stat().st_size
+
+            part_meta = dict(meta)
+
+            part_meta["duration"] = await media_duration(job, part)
+
+            part_meta["title"] = f"{title[:50]} ({index}/{len(parts)})"
+
+            await send_part(
+                client,
+                job,
+                part,
+                f"{base_name} - Part {index:02d}{suffix}",
+                make_caption(title, quality, converted, index, len(parts)),
+                offset,
+                total,
+                kind,
+                part_meta,
+            )
+
+            offset += part_size
+
+            job.meter.update(
+                offset,
+                total,
+            )
+
+            part.unlink(missing_ok=True)
+
+        return
+
+    # Raw slices: only when a playable split was not possible.
+    count = max(
+        1,
+        (size + limit - 1) // limit,
+    )
+
+    job.meter.reset(
+        "Upload",
+        size,
+    )
+
+    for index in range(count):
         job.check()
 
         offset = index * limit
@@ -968,75 +1640,51 @@ async def upload_file(
             size - offset,
         )
 
-        temporary = None
+        if config.CHECK_DISK_SPACE:
+            free = shutil.disk_usage(
+                path.parent
+            ).free
 
-        if parts == 1:
-            current = path
-
-            filename = (
-                base_name + path.suffix
+            margin = (
+                config.DISK_MARGIN_MB * MIB
             )
 
-        else:
-            if config.CHECK_DISK_SPACE:
-                free = shutil.disk_usage(
-                    path.parent
-                ).free
-
-                margin = (
-                    config.DISK_MARGIN_MB * MIB
+            if free < length + margin:
+                raise TaskError(
+                    "Insufficient disk space to prepare "
+                    "the next Telegram upload part."
                 )
 
-                if free < length + margin:
-                    raise TaskError(
-                        "Insufficient disk space to prepare "
-                        "the next Telegram upload part."
-                    )
+        temporary = path.with_name(
+            f"part.{index + 1:04d}"
+        )
 
-            temporary = path.with_name(
-                f"part.{index + 1:04d}"
-            )
-
-            current = temporary
-
-            filename = (
-                f"{base_name}{path.suffix}."
-                f"{index + 1:04d}"
-            )
+        filename = (
+            f"{base_name}{suffix}."
+            f"{index + 1:04d}"
+        )
 
         try:
-            if temporary:
-                await prepare_part(
-                    path,
-                    temporary,
-                    offset,
-                    length,
-                    job,
-                )
-
-            job.check()
-
-            caption = (
-                f"{title[:400]}\n\n"
-                f"Quality: {quality}\n"
-                "Original streams • No re-encoding"
+            await prepare_part(
+                path,
+                temporary,
+                offset,
+                length,
+                job,
             )
 
-            if parts > 1:
-                caption += (
-                    f"\nPart {index + 1}/{parts}"
-                    "\nJoin all parts in numerical order "
-                    "before playback."
-                )
+            job.check()
 
             await send_part(
                 client,
                 job,
-                current,
+                temporary,
                 filename,
-                caption,
+                make_caption(title, quality, converted, index + 1, count, False),
                 offset,
                 size,
+                "document",
+                {"thumb": thumb},
             )
 
             job.meter.update(
@@ -1045,10 +1693,9 @@ async def upload_file(
             )
 
         finally:
-            if temporary:
-                temporary.unlink(
-                    missing_ok=True
-                )
+            temporary.unlink(
+                missing_ok=True
+            )
 
     job.check()
 
@@ -1093,74 +1740,101 @@ async def remove_directory(folder):
             )
 
 
-async def process_item(
-    client,
+def filesystem_error(exc):
+    if getattr(exc, "errno", None) == 28:
+        return TaskError(
+            "Insufficient storage space."
+        )
+
+    return TaskError(
+        "Local filesystem failure "
+        f"({type(exc).__name__})."
+    )
+
+
+async def download_item(
     job,
+    root,
+    index,
     url,
-    folder,
+    meter,
+    multi,
 ):
-    job.check()
+    folder = root / f"item_{index:04d}"
 
-    job.current_url = url
+    await remove_directory(folder)
 
-    job.meter.reset("Download")
-
-    job.reporting = True
-
-    await edit_status(
-        job,
-        job.progress_text(),
+    folder.mkdir(
+        mode=0o700
     )
 
-    result = await run_worker(
-        job,
-        folder,
-        url,
-        "download",
-    )
+    meter.reset("Download")
 
-    job.check()
+    extra = {
+        "playlist_item": bool(multi),
+        "stream_compat": job.mode == "video" and job.send_video == "video",
+    }
 
-    filename = result.get("filename") or ""
+    if not multi and job.info:
+        extra["clients"] = job.info.get("clients") or []
+        extra["duration"] = job.info.get("duration") or 0
 
-    if not re.fullmatch(
-        r"media\.(?:mkv|mp4|webm|opus|m4a|mka)",
-        filename,
-    ):
-        raise TaskError(
-            "The download worker returned an invalid output path."
+    try:
+        result = await run_worker(
+            job,
+            folder,
+            url,
+            "download",
+            meter=meter,
+            extra=extra,
         )
 
-    path = (
-        folder / filename
-    ).resolve()
+        job.check()
 
-    if (
-        path.parent != folder.resolve()
-        or not path.is_file()
-        or path.stat().st_size <= 0
-    ):
-        raise TaskError(
-            "The downloaded output file could not be found."
+        filename = result.get("filename") or ""
+
+        if not OUTPUT_RE.fullmatch(filename):
+            raise TaskError(
+                "The download worker returned an invalid output path."
+            )
+
+        path = (
+            folder / filename
+        ).resolve()
+
+        if (
+            path.parent != folder.resolve()
+            or not path.is_file()
+            or path.stat().st_size <= 0
+        ):
+            raise TaskError(
+                "The downloaded output file could not be found."
+            )
+
+        return folder, path, result
+
+    except OSError as exc:
+        await remove_directory(folder)
+
+        raise filesystem_error(exc) from None
+
+    except BaseException:
+        await remove_directory(folder)
+
+        raise
+
+
+async def log_download(job, url):
+    with contextlib.suppress(Exception):
+        await db.log_download(
+            job.owner,
+            url,
+            (
+                f"video:{job.vq}:{job.vf}:{job.vc}"
+                if job.mode == "video"
+                else f"audio:{job.af}:{job.aq}"
+            ),
         )
-
-    title = result.get(
-        "title",
-        "YouTube",
-    )
-
-    quality = result.get(
-        "quality",
-        "Original",
-    )
-
-    await upload_file(
-        client,
-        job,
-        path,
-        title,
-        quality,
-    )
 
 
 async def transfer_job(client, job):
@@ -1182,6 +1856,8 @@ async def transfer_job(client, job):
 
         job.folder = root
 
+        next_task = None
+
         try:
             job.current_url = job.url
 
@@ -1190,29 +1866,36 @@ async def transfer_job(client, job):
             job.reporting = True
 
             if job.playlist:
-                metadata = root / "playlist"
+                urls = list(job.entries or [])
 
-                metadata.mkdir(
-                    mode=0o700
-                )
+                if not urls:
+                    metadata = root / "playlist"
 
-                try:
-                    result = await run_worker(
-                        job,
-                        metadata,
-                        job.url,
-                        "playlist",
+                    metadata.mkdir(
+                        mode=0o700
                     )
 
-                    urls = result.get(
-                        "entries",
-                        [],
-                    )
+                    job.meter.reset("Reading playlist")
 
-                finally:
-                    await remove_directory(
-                        metadata
-                    )
+                    try:
+                        result = await run_worker(
+                            job,
+                            metadata,
+                            job.url,
+                            "playlist",
+                        )
+
+                        urls = result.get(
+                            "entries",
+                            [],
+                        )
+
+                        job.playlist_title = result.get("title") or job.playlist_title
+
+                    finally:
+                        await remove_directory(
+                            metadata
+                        )
 
             else:
                 urls = [job.url]
@@ -1222,27 +1905,64 @@ async def transfer_job(client, job):
                     "No downloadable videos were found."
                 )
 
-            for index, url in enumerate(
-                urls,
-                start=1,
-            ):
-                job.check()
+            job.total_items = len(urls)
 
-                folder = root / f"item_{index:04d}"
+            job.user_thumb = await user_thumbnail(
+                client,
+                job,
+                root,
+            )
 
-                folder.mkdir(
-                    mode=0o700
+            multi = len(urls) > 1
+
+            prefetch = multi and bool(
+                getattr(config, "PLAYLIST_PREFETCH", True)
+            )
+
+            def start(index, meter):
+                return asyncio.create_task(
+                    download_item(
+                        job,
+                        root,
+                        index,
+                        urls[index - 1],
+                        meter,
+                        multi,
+                    )
                 )
 
-                try:
-                    await process_item(
-                        client,
-                        job,
-                        url,
-                        folder,
-                    )
+            next_task = start(1, job.meter)
 
-                    completed += 1
+            for index in range(1, len(urls) + 1):
+                job.check()
+
+                job.item_index = index
+
+                job.current_url = urls[index - 1]
+
+                task, next_task = next_task, None
+
+                if task is None:
+                    task = start(index, job.meter)
+
+                item = None
+
+                try:
+                    try:
+                        item = await task
+
+                    except TaskError as exc:
+                        # The prefetch may have run out of disk next to the previous
+                        # file: try once more now that it has been removed.
+                        if (
+                            index > 1
+                            and prefetch
+                            and "disk space" in str(exc).lower()
+                        ):
+                            item = await start(index, job.meter)
+
+                        else:
+                            raise
 
                 except TaskStopped:
                     raise
@@ -1255,42 +1975,105 @@ async def transfer_job(client, job):
 
                     failed += 1
 
-                    if len(urls) == 1:
+                    if not multi:
                         raise
 
                     failures.append(
                         f"Item {index}: {str(exc)}"
                     )
 
-                except OSError as exc:
-                    job.check()
+                if index < len(urls) and prefetch:
+                    job.next_meter = Meter()
 
-                    if exc.errno == 28:
-                        raise TaskError(
-                            "Insufficient storage space."
-                        ) from None
-
-                    raise TaskError(
-                        "Local filesystem failure "
-                        f"({type(exc).__name__})."
-                    ) from None
-
-                finally:
-                    job.reporting = False
-
-                    await remove_directory(
-                        folder
+                    next_task = start(
+                        index + 1,
+                        job.next_meter,
                     )
+
+                if item:
+                    folder, path, result = item
+
+                    try:
+                        await upload_file(
+                            client,
+                            job,
+                            path,
+                            result,
+                            folder,
+                        )
+
+                        completed += 1
+
+                        await log_download(
+                            job,
+                            urls[index - 1],
+                        )
+
+                    except TaskStopped:
+                        raise
+
+                    except asyncio.CancelledError:
+                        raise
+
+                    except TaskError as exc:
+                        job.check()
+
+                        failed += 1
+
+                        if not multi:
+                            raise
+
+                        failures.append(
+                            f"Item {index}: {str(exc)}"
+                        )
+
+                    except OSError as exc:
+                        job.check()
+
+                        error = filesystem_error(exc)
+
+                        failed += 1
+
+                        if not multi:
+                            raise error from None
+
+                        failures.append(
+                            f"Item {index}: {str(error)}"
+                        )
+
+                    finally:
+                        await remove_directory(
+                            folder
+                        )
+
+                if next_task is not None:
+                    job.meter = job.next_meter or Meter()
+                    job.next_meter = None
+
+                elif index < len(urls):
+                    job.meter.reset("Download")
 
             return completed, failed, failures
 
         finally:
-            if job.process is not None:
-                await terminate_process(
-                    job.process
+            job.reporting = False
+
+            if next_task is not None and not next_task.done():
+                next_task.cancel()
+
+                await asyncio.gather(
+                    next_task,
+                    return_exceptions=True,
                 )
 
-                job.process = None
+            job.next_meter = None
+
+            for process in list(job.processes):
+                await terminate_process(
+                    process
+                )
+
+            job.processes.clear()
 
             await remove_directory(root)
 
@@ -1311,6 +2094,7 @@ async def execute_job(client, job):
                     "for a download slot.\n\n"
                     f"Stop → /c_{job.key}"
                 ),
+                final=True,
                 markup=cancel_menu(job.key),
             )
 
@@ -1322,6 +2106,7 @@ async def execute_job(client, job):
             await edit_status(
                 job,
                 job.progress_text(),
+                final=True,
             )
 
         job.check()
@@ -1364,9 +2149,14 @@ async def execute_job(client, job):
                 "\n\n" + details
             )
 
+            if len(failures) > 6:
+                final_text += f"\n… and {len(failures) - 6} more."
+
         if completed:
             final_text += (
-                "\n\nOriginal quality preserved."
+                "\n\nConverted as requested."
+                if job.mode == "audio" and job.af == "mp3"
+                else "\n\nOriginal quality preserved."
             )
 
     except TaskStopped:
@@ -1394,7 +2184,7 @@ async def execute_job(client, job):
             )
 
         else:
-            log.error(
+            log.exception(
                 "Task %s unexpected failure: %s",
                 job.key,
                 type(exc).__name__,
@@ -1420,12 +2210,12 @@ async def execute_job(client, job):
                 return_exceptions=True,
             )
 
-        if job.process is not None:
+        for process in list(job.processes):
             await terminate_process(
-                job.process
+                process
             )
 
-            job.process = None
+        job.processes.clear()
 
         if job.folder:
             await remove_directory(
@@ -1459,6 +2249,166 @@ def cancel_menu(key):
     ])
 
 
+def quality_options(job):
+    """(value, label) of the quality buttons."""
+    heights = (job.info or {}).get("heights") or []
+
+    if job.playlist or not heights:
+        return [("0", "⭐ Best")] + [
+            (str(height), "≤ " + height_label(height))
+            for height in PLAYLIST_TIERS
+        ]
+
+    options = []
+
+    for item in heights:
+        label = height_label(
+            item.get("height"),
+            item.get("fps"),
+        )
+
+        if item.get("size"):
+            label += " · " + human_bytes(item["size"])
+
+        options.append(
+            (str(item.get("height")), label)
+        )
+
+    return options
+
+
+def selected_size(job):
+    info = job.info or {}
+
+    if job.playlist or not info:
+        return 0
+
+    duration = int(info.get("duration") or 0)
+
+    if job.mode == "audio":
+        if job.af == "mp3":
+            return int((int(job.aq) or 320) * 1000 / 8 * duration)
+
+        return int(info.get("audio_size") or 0)
+
+    for item in info.get("heights") or []:
+        if str(item.get("height")) == job.vq:
+            return int(item.get("size") or 0)
+
+    return 0
+
+
+def menu_text(job):
+    info = job.info or {}
+
+    lines = []
+
+    if job.playlist_only:
+        lines.append(
+            "📚 <b>"
+            + html.escape(job.playlist_title or "YouTube playlist")
+            + "</b>"
+        )
+
+        count = len(job.entries or [])
+
+        line = f"🎞 {count} video" + ("s" if count != 1 else "")
+
+        if job.playlist_total > count:
+            line += f" (first {count} of {job.playlist_total})"
+
+        lines.append(line)
+
+    else:
+        lines.append(
+            ("📱 " if info.get("short") else "🎬 ")
+            + "<b>"
+            + html.escape(info.get("title") or "YouTube")
+            + "</b>"
+        )
+
+        details = []
+
+        if info.get("uploader"):
+            details.append("👤 " + html.escape(info["uploader"]))
+
+        if info.get("duration"):
+            details.append("⏱ " + human_time(info["duration"]))
+
+        if info.get("short"):
+            details.append("Shorts")
+
+        if details:
+            lines.append(" · ".join(details))
+
+        heights = info.get("heights") or []
+
+        if heights:
+            best = heights[0]
+
+            line = "🏆 Best available: " + height_label(best["height"], best.get("fps"))
+
+            if best["height"] < 2160:
+                line += " (no 4K / 8K for this video)"
+
+            lines.append(line)
+
+        if job.playlist:
+            lines.append(
+                "📚 Whole playlist selected - the quality is an upper limit for every video."
+            )
+
+    lines.append("")
+
+    if job.mode == "video":
+        if job.vq == "0" or job.playlist:
+            quality = (
+                "Best available"
+                if job.vq == "0"
+                else "up to " + height_label(job.vq)
+            )
+
+        else:
+            fps = 0
+
+            for item in info.get("heights") or []:
+                if str(item.get("height")) == job.vq:
+                    fps = item.get("fps") or 0
+
+            quality = height_label(job.vq, fps)
+
+        lines.append(f"Mode: 🎬 Video · Quality: {quality}")
+        lines.append(
+            f"Format: {VIDEO_FORMAT_NAMES[job.vf]} · Codec: {VIDEO_CODECS[job.vc]} · "
+            f"Send as: {VIDEO_SEND[job.send_video]}"
+        )
+
+    else:
+        lines.append(
+            f"Mode: 🎵 Audio · Format: {AUDIO_FORMATS[job.af]} · "
+            f"Bitrate: {AUDIO_QUALITY[job.aq]}"
+        )
+        lines.append(f"Send as: {AUDIO_SEND[job.send_audio]}")
+
+    size = selected_size(job)
+
+    if size:
+        lines.append(f"Estimated size: ≈ {human_bytes(size)}")
+
+        limit, _ = upload_limits()
+
+        if size > limit:
+            lines.append(
+                f"📦 Above {human_bytes(limit)} - it will be sent in "
+                f"{math.ceil(size / limit)} parts."
+            )
+
+    lines.append("")
+    lines.append("Pick the options below, then tap ⬇ Download.")
+
+    return "\n".join(lines)
+
+
 def settings_menu(job):
     def button(text, action):
         return Button(
@@ -1468,79 +2418,97 @@ def settings_menu(job):
             ),
         )
 
+    def mark(text, selected):
+        return ("✅ " + text) if selected else text
+
+    def grid(buttons, width):
+        return [
+            buttons[index:index + width]
+            for index in range(0, len(buttons), width)
+        ]
+
     rows = [
         [
-            button(
-                "🎬 Video"
-                + (
-                    " ✓"
-                    if job.mode == "video"
-                    else ""
-                ),
-                "video",
-            ),
-
-            button(
-                "🎵 Audio"
-                + (
-                    " ✓"
-                    if job.mode == "audio"
-                    else ""
-                ),
-                "audio",
-            ),
+            button(mark("🎬 Video", job.mode == "video"), "video"),
+            button(mark("🎵 Audio", job.mode == "audio"), "audio"),
         ]
     ]
 
-    if job.has_playlist:
+    if job.has_playlist and not job.playlist_only:
         rows.append([
-            button(
-                "📚 Playlist"
-                if job.playlist
-                else "🎞 Single video",
-                "playlist",
-            )
+            button(mark("🎞 This video", not job.playlist), "single"),
+            button(mark("📚 Whole playlist", job.playlist), "playlist"),
         ])
 
     if job.mode == "video":
-        rows.extend([
-            [
-                button(
-                    "🎥 " + VIDEO_FORMATS[job.vf],
-                    "vf",
-                )
-            ],
-            [
-                button(
-                    "📺 " + VIDEO_QUALITY[job.vq],
-                    "vq",
-                )
-            ],
+        rows.append([button("— 📺 Quality —", "noop")])
+
+        rows.extend(
+            grid(
+                [
+                    button(mark(label, job.vq == value), f"q:{value}")
+                    for value, label in quality_options(job)
+                ],
+                2,
+            )
+        )
+
+        rows.append([button("— 📦 Format · Codec —", "noop")])
+
+        rows.append([
+            button(mark(label, job.vf == value), f"vf:{value}")
+            for value, label in VIDEO_FORMATS.items()
         ])
 
-    rows.extend([
-        [
-            button(
-                "🎧 " + AUDIO_FORMATS[job.af],
-                "af",
+        rows.append([
+            button(mark(label, job.vc == value), f"vc:{value}")
+            for value, label in VIDEO_CODECS.items()
+        ])
+
+        rows.append([
+            button(mark("📺 As video", job.send_video == "video"), "sv:video"),
+            button(mark("📄 As file", job.send_video == "document"), "sv:document"),
+        ])
+
+    else:
+        rows.append([button("— 🎧 Audio format —", "noop")])
+
+        rows.extend(
+            grid(
+                [
+                    button(mark(label, job.af == value), f"af:{value}")
+                    for value, label in AUDIO_FORMATS.items()
+                ],
+                2,
             )
-        ],
-        [
-            button(
-                "🔊 " + AUDIO_QUALITY[job.aq],
-                "aq",
+        )
+
+        rows.append([button("— 🔊 Bitrate —", "noop")])
+
+        rows.extend(
+            grid(
+                [
+                    button(mark(label, job.aq == value), f"aq:{value}")
+                    for value, label in AUDIO_QUALITY.items()
+                ],
+                3,
             )
-        ],
-        [
-            button(
-                "⬇ Download",
-                "start",
-            ),
-            button(
-                "✖ Cancel",
-                "cancel",
-            ),
-        ],
+        )
+
+        rows.append([
+            button(mark("🎵 As audio", job.send_audio == "audio"), "sa:audio"),
+            button(mark("📄 As file", job.send_audio == "document"), "sa:document"),
+        ])
+
+    rows.append([
+        button(
+            "⬇ Download",
+            "start",
+        ),
+        button(
+            "✖ Cancel",
+            "cancel",
+        ),
     ])
 
     return Markup(rows)
@@ -1554,6 +2522,13 @@ def cycle(options, current):
     return keys[
         (index + 1) % len(keys)
     ]
+
+
+CHANNEL_RE = re.compile(
+    r"^/(@[^/?#\s]+|channel/UC[A-Za-z0-9_-]{22}|c/[^/?#\s]+|user/[^/?#\s]+)"
+    r"(?:/(videos|shorts|streams|featured|playlists|releases|podcasts|live|community|about))?/?$",
+    re.I,
+)
 
 
 def normalize_youtube_url(url):
@@ -1570,6 +2545,8 @@ def normalize_youtube_url(url):
         "music.youtube.com",
         "youtu.be",
         "www.youtu.be",
+        "youtube-nocookie.com",
+        "www.youtube-nocookie.com",
     }
 
     if hostname not in allowed:
@@ -1592,16 +2569,18 @@ def normalize_youtube_url(url):
 
     video_id = None
 
+    path = parsed.path or "/"
+
     if hostname in (
         "youtu.be",
         "www.youtu.be",
     ):
         video_id = (
-            parsed.path.strip("/")
+            path.strip("/")
             .split("/")[0]
         )
 
-    elif parsed.path == "/watch":
+    elif path.rstrip("/") == "/watch":
         video_id = query.get(
             "v",
             [None],
@@ -1609,9 +2588,9 @@ def normalize_youtube_url(url):
 
     else:
         match = re.match(
-            r"^/(?:shorts|live|embed|v)/"
+            r"^/(?:shorts|live|embed|v|e)/"
             r"([A-Za-z0-9_-]{11})(?:/|$)",
-            parsed.path,
+            path,
         )
 
         if match:
@@ -1639,7 +2618,31 @@ def normalize_youtube_url(url):
             + playlist_id
         )
 
+    channel = CHANNEL_RE.match(path)
+
+    if channel and hostname not in ("youtu.be", "www.youtu.be"):
+        tab = (channel.group(2) or "videos").lower()
+
+        if tab not in ("videos", "shorts", "streams"):
+            tab = "videos"
+
+        return (
+            "https://www.youtube.com/"
+            + channel.group(1)
+            + "/"
+            + tab
+        )
+
     return None
+
+
+def is_playlist_only(url):
+    parsed = urlparse(url)
+
+    return (
+        parsed.path == "/playlist"
+        or bool(CHANNEL_RE.match(parsed.path))
+    )
 
 
 async def expire_menu(job):
@@ -1651,10 +2654,129 @@ async def expire_menu(job):
     ):
         JOBS.pop(job.key, None)
 
+        job.cancelled = True
+
+        if job.probe_task and not job.probe_task.done():
+            job.probe_task.cancel()
+
         with contextlib.suppress(Exception):
             await job.message.edit_text(
                 "⌛ This download menu has expired."
             )
+
+
+async def probe_job(job):
+    root = DOWNLOAD_DIR / (
+        uuid.uuid4().hex + "_parts"
+    )
+
+    root.mkdir(
+        parents=True,
+        mode=0o700,
+    )
+
+    try:
+        async with PROBE_SLOTS:
+            job.check()
+
+            if job.playlist_only:
+                result = await asyncio.wait_for(
+                    run_worker(
+                        job,
+                        root,
+                        job.url,
+                        "playlist",
+                    ),
+                    PROBE_TIMEOUT,
+                )
+
+                job.entries = list(result.get("entries") or [])
+                job.playlist_title = str(result.get("title") or "")
+                job.playlist_total = int(result.get("total") or len(job.entries))
+
+            else:
+                result = await asyncio.wait_for(
+                    run_worker(
+                        job,
+                        root,
+                        job.url,
+                        "probe",
+                    ),
+                    PROBE_TIMEOUT,
+                )
+
+                if result.get("is_live"):
+                    raise TaskError(
+                        "This is a live stream or an upcoming premiere. "
+                        "It can be downloaded after it has ended."
+                    )
+
+                job.info = result
+
+                heights = result.get("heights") or []
+
+                if heights:
+                    job.vq = str(heights[0]["height"])
+
+                else:
+                    job.mode = "audio"
+
+        job.check()
+
+        job.ready = True
+
+        await edit_status(
+            job,
+            menu_text(job),
+            final=True,
+            markup=settings_menu(job),
+        )
+
+    except (TaskStopped, asyncio.CancelledError):
+        pass
+
+    except asyncio.TimeoutError:
+        JOBS.pop(job.key, None)
+
+        await edit_status(
+            job,
+            "❌ YouTube took too long to answer. Please send the link again.",
+            final=True,
+        )
+
+    except TaskError as exc:
+        JOBS.pop(job.key, None)
+
+        await edit_status(
+            job,
+            "❌ Could not read this link.\n\n" + html.escape(str(exc)),
+            final=True,
+        )
+
+    except Exception as exc:
+        JOBS.pop(job.key, None)
+
+        log.exception(
+            "Task %s probe failure: %s",
+            job.key,
+            type(exc).__name__,
+        )
+
+        await edit_status(
+            job,
+            f"❌ Could not read this link ({html.escape(type(exc).__name__)}).",
+            final=True,
+        )
+
+    finally:
+        for process in list(job.processes):
+            await terminate_process(process)
+
+        job.processes.clear()
+
+        await remove_directory(root)
+
+        job.probe_task = None
 
 
 async def receive_url(client, message):
@@ -1668,6 +2790,18 @@ async def receive_url(client, message):
     if not match:
         return
 
+    if not await enforce(client, message):
+        return
+
+    user = message.from_user
+
+    with contextlib.suppress(Exception):
+        await db.add_user(
+            user.id,
+            user.first_name or "there",
+            user.username,
+        )
+
     raw_url = match.group(0).rstrip(
         ".,)!]}>"
     )
@@ -1676,11 +2810,9 @@ async def receive_url(client, message):
 
     if not url:
         return await message.reply_text(
-            "Please provide a valid YouTube video "
-            "or playlist URL."
+            "Please provide a valid YouTube video, Shorts, "
+            "playlist or channel URL."
         )
-
-    user = message.from_user
 
     name = " ".join(
         part
@@ -1703,6 +2835,8 @@ async def receive_url(client, message):
         parsed.query
     )
 
+    playlist_only = is_playlist_only(url)
+
     job = Job(
         key=create_key(),
         owner=user.id,
@@ -1711,10 +2845,9 @@ async def receive_url(client, message):
         url=url,
         has_playlist=bool(
             query.get("list")
-        ),
-        playlist=(
-            parsed.path == "/playlist"
-        ),
+        ) or playlist_only,
+        playlist=playlist_only,
+        playlist_only=playlist_only,
     )
 
     JOBS[job.key] = job
@@ -1722,20 +2855,21 @@ async def receive_url(client, message):
     try:
         job.message = await message.reply_text(
             (
-                "YouTube Downloader\n\n"
-                "Choose video or audio.\n"
-                "Tap a setting to cycle its options.\n\n"
-                "The highest compatible native quality "
-                "will be selected.\n"
-                "No automatic downscaling or re-encoding."
+                "🔎 Reading the playlist…"
+                if playlist_only
+                else "🔎 Reading the available qualities…"
             ),
             parse_mode=ParseMode.DISABLED,
-            reply_markup=settings_menu(job),
+            reply_markup=cancel_menu(job.key),
         )
 
     except Exception:
         JOBS.pop(job.key, None)
         raise
+
+    job.probe_task = track_task(
+        probe_job(job)
+    )
 
     track_task(
         expire_menu(job)
@@ -1751,6 +2885,9 @@ async def request_cancel(job):
 
     if not job.running:
         JOBS.pop(job.key, None)
+
+        if job.probe_task and not job.probe_task.done():
+            job.probe_task.cancel()
 
         await edit_status(
             job,
@@ -1816,6 +2953,103 @@ async def answer_callback(
         )
 
 
+def apply_action(job, action):
+    """Change one menu setting. True = changed, False = already selected,
+    a string = refused (shown to the user), None = unknown action."""
+    if action in ("audio", "video"):
+        if job.mode == action:
+            return False
+
+        if (
+            action == "video"
+            and not job.playlist
+            and job.info
+            and not job.info.get("heights")
+        ):
+            return "This video has no video streams, only audio."
+
+        job.mode = action
+
+        return True
+
+    if action in ("single", "playlist"):
+        if job.playlist_only:
+            return "This link is a playlist / channel only."
+
+        wanted = action == "playlist"
+
+        if job.playlist == wanted:
+            return False
+
+        job.playlist = wanted
+
+        values = [value for value, _ in quality_options(job)]
+
+        if job.vq not in values:
+            job.vq = values[0] if not wanted else "0"
+
+        if not wanted and job.info and not job.info.get("heights"):
+            job.mode = "audio"
+
+        return True
+
+    if action == "playlist_toggle":
+        return apply_action(job, "single" if job.playlist else "playlist")
+
+    name, _, value = action.partition(":")
+
+    if not value:
+        legacy = {
+            "vf": ("vf", VIDEO_FORMATS),
+            "af": ("af", AUDIO_FORMATS),
+            "aq": ("aq", AUDIO_QUALITY),
+        }
+
+        if name in legacy:
+            attribute, options = legacy[name]
+            setattr(job, attribute, cycle(options, getattr(job, attribute)))
+            return True
+
+        return None
+
+    if name == "q":
+        values = [option for option, _ in quality_options(job)]
+
+        if value not in values:
+            return None
+
+        if job.vq == value:
+            return False
+
+        job.vq = value
+
+        return True
+
+    targets = {
+        "vf": ("vf", VIDEO_FORMATS),
+        "vc": ("vc", VIDEO_CODECS),
+        "af": ("af", AUDIO_FORMATS),
+        "aq": ("aq", AUDIO_QUALITY),
+        "sv": ("send_video", VIDEO_SEND),
+        "sa": ("send_audio", AUDIO_SEND),
+    }
+
+    if name not in targets:
+        return None
+
+    attribute, options = targets[name]
+
+    if value not in options:
+        return None
+
+    if getattr(job, attribute) == value:
+        return False
+
+    setattr(job, attribute, value)
+
+    return True
+
+
 async def youtube_callback(client, query):
     if (
         not query.data
@@ -1862,6 +3096,12 @@ async def youtube_callback(client, query):
 
         return
 
+    if action == "noop":
+        return await answer_callback(
+            query,
+            "Pick one of the options below.",
+        )
+
     if job.running:
         return await answer_callback(
             query,
@@ -1874,7 +3114,20 @@ async def youtube_callback(client, query):
             "This task was cancelled.",
         )
 
+    if not job.ready:
+        return await answer_callback(
+            query,
+            "Still reading the link, one moment…",
+        )
+
     if action == "start":
+        if not await is_subscribed(client, query.from_user.id):
+            return await answer_callback(
+                query,
+                FORCE_SUB_STILL_NOT_JOINED,
+                True,
+            )
+
         if job.owner in ACTIVE:
             return await answer_callback(
                 query,
@@ -1901,60 +3154,35 @@ async def youtube_callback(client, query):
 
         return
 
-    if action in ("audio", "video"):
-        if job.mode == action:
-            return await answer_callback(
-                query,
-                "Already selected.",
-            )
+    changed = apply_action(job, action)
 
-        job.mode = action
-
-    elif action == "playlist":
-        if urlparse(job.url).path == "/playlist":
-            return await answer_callback(
-                query,
-                "This URL contains only a playlist.",
-                True,
-            )
-
-        job.playlist = not job.playlist
-
-    elif action == "vf":
-        job.vf = cycle(
-            VIDEO_FORMATS,
-            job.vf,
-        )
-
-    elif action == "af":
-        job.af = cycle(
-            AUDIO_FORMATS,
-            job.af,
-        )
-
-    elif action == "vq":
-        job.vq = cycle(
-            VIDEO_QUALITY,
-            job.vq,
-        )
-
-    elif action == "aq":
-        job.aq = cycle(
-            AUDIO_QUALITY,
-            job.aq,
-        )
-
-    else:
+    if changed is None:
         return await answer_callback(
             query,
             "Unknown option.",
         )
 
+    if changed is False:
+        return await answer_callback(
+            query,
+            "Already selected.",
+        )
+
+    if isinstance(changed, str):
+        return await answer_callback(
+            query,
+            changed,
+            True,
+        )
+
     await answer_callback(query)
 
     try:
-        await query.message.edit_reply_markup(
-            reply_markup=settings_menu(job)
+        await query.message.edit_text(
+            menu_text(job),
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
+            reply_markup=settings_menu(job),
         )
 
     except MessageNotModified:
@@ -1964,6 +3192,12 @@ async def youtube_callback(client, query):
         log.warning(
             "Menu flood wait: %s seconds",
             exc.value,
+        )
+
+    except Exception as exc:
+        log.warning(
+            "Menu update failed: %s",
+            type(exc).__name__,
         )
 
 
@@ -1998,6 +3232,7 @@ def register_youtube(bot):
 
     log.info(
         "YouTube handler registered: "
-        "isolated workers, live progress, "
-        "cookie validation and cancellation enabled."
+        "videos, Shorts, playlists, channels and audio; quality menu up to 8K; "
+        "isolated workers, parallel fragments, pooled uploads, "
+        "live progress and cancellation enabled."
     )
