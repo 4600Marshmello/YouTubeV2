@@ -512,6 +512,9 @@ class Job:
     running: bool = False
     cancelled: bool = False
 
+    # Menu step: "type" (Video / Audio), "quality", "final" (Download).
+    step: str = "type"
+
     info: dict = None
     entries: list = None
     playlist_title: str = ""
@@ -2265,14 +2268,14 @@ async def execute_job(client, job):
 
     except TaskStopped:
         final_text = (
-            f"✖ Task #ID{job.key} cancelled."
+            f"Task #ID{job.key} cancelled."
         )
 
     except asyncio.CancelledError:
         job.cancelled = True
 
         final_text = (
-            f"✖ Task #ID{job.key} cancelled."
+            f"Task #ID{job.key} cancelled."
         )
 
     except TaskError as exc:
@@ -2284,7 +2287,7 @@ async def execute_job(client, job):
     except Exception as exc:
         if job.cancelled:
             final_text = (
-                f"✖ Task #ID{job.key} cancelled."
+                f"Task #ID{job.key} cancelled."
             )
 
         else:
@@ -2346,7 +2349,7 @@ def cancel_menu(key):
     return Markup([
         [
             Button(
-                "✖ Cancel",
+                "Cancel",
                 callback_data=f"yt:{key}:cancel",
             )
         ]
@@ -2358,8 +2361,8 @@ def quality_options(job):
     heights = (job.info or {}).get("heights") or []
 
     if job.playlist or not heights:
-        return [("0", "⭐ Best")] + [
-            (str(height), "≤ " + height_label(height))
+        return [("0", "Best")] + [
+            (str(height), height_label(height))
             for height in PLAYLIST_TIERS
         ]
 
@@ -2409,14 +2412,14 @@ def menu_text(job):
 
     if job.playlist_only:
         lines.append(
-            "📚 <b>"
+            "<b>"
             + html.escape(job.playlist_title or "YouTube playlist")
             + "</b>"
         )
 
         count = len(job.entries or [])
 
-        line = f"🎞 {count} video" + ("s" if count != 1 else "")
+        line = f"{count} video" + ("s" if count != 1 else "")
 
         if job.playlist_total > count:
             line += f" (first {count} of {job.playlist_total})"
@@ -2425,8 +2428,7 @@ def menu_text(job):
 
     else:
         lines.append(
-            ("📱 " if info.get("short") else "🎬 ")
-            + "<b>"
+            "<b>"
             + html.escape(info.get("title") or "YouTube")
             + "</b>"
         )
@@ -2434,10 +2436,10 @@ def menu_text(job):
         details = []
 
         if info.get("uploader"):
-            details.append("👤 " + html.escape(info["uploader"]))
+            details.append(html.escape(info["uploader"]))
 
         if info.get("duration"):
-            details.append("⏱ " + human_time(info["duration"]))
+            details.append(human_time(info["duration"]))
 
         if info.get("short"):
             details.append("Shorts")
@@ -2447,10 +2449,10 @@ def menu_text(job):
 
         heights = info.get("heights") or []
 
-        if heights:
+        if heights and job.step == "type":
             best = heights[0]
 
-            line = "🏆 Best available: " + height_label(best["height"], best.get("fps"))
+            line = "Best available: " + height_label(best["height"], best.get("fps"))
 
             if best["height"] < 2160:
                 line += " (no 4K / 8K for this video)"
@@ -2459,10 +2461,15 @@ def menu_text(job):
 
         if job.playlist:
             lines.append(
-                "📚 Whole playlist selected - the quality is an upper limit for every video."
+                "Whole playlist selected. The quality is an upper limit for every video."
             )
 
     lines.append("")
+
+    if job.step == "type":
+        lines.append("Choose what you want to download.")
+
+        return "\n".join(lines)
 
     if job.mode == "video":
         if job.vq == "0" or job.playlist:
@@ -2481,15 +2488,27 @@ def menu_text(job):
 
             quality = height_label(job.vq, fps)
 
-        lines.append(f"Mode: 🎬 Video · Quality: {quality}")
+        if job.step == "quality":
+            lines.append("Mode: Video")
+            lines.append("Choose the quality.")
+
+            return "\n".join(lines)
+
+        lines.append(f"Mode: Video · Quality: {quality}")
         lines.append(
             f"Format: {VIDEO_FORMAT_NAMES[job.vf]} · Codec: {VIDEO_CODECS[job.vc]} · "
             f"Send as: {VIDEO_SEND[job.send_video]}"
         )
 
     else:
+        if job.step == "quality":
+            lines.append("Mode: Audio")
+            lines.append("Choose the format and bitrate, then tap Next.")
+
+            return "\n".join(lines)
+
         lines.append(
-            f"Mode: 🎵 Audio · Format: {AUDIO_FORMATS[job.af]} · "
+            f"Mode: Audio · Format: {AUDIO_FORMATS[job.af]} · "
             f"Bitrate: {AUDIO_QUALITY[job.aq]}"
         )
         lines.append(f"Send as: {AUDIO_SEND[job.send_audio]}")
@@ -2503,12 +2522,12 @@ def menu_text(job):
 
         if size > limit:
             lines.append(
-                f"📦 Above {human_bytes(limit)} - it will be sent in "
+                f"Above {human_bytes(limit)}, it will be sent in "
                 f"{math.ceil(size / limit)} parts."
             )
 
     lines.append("")
-    lines.append("Pick the options below, then tap ⬇ Download.")
+    lines.append("Tap Download to start.")
 
     return "\n".join(lines)
 
@@ -2523,7 +2542,7 @@ def settings_menu(job):
         )
 
     def mark(text, selected):
-        return ("✅ " + text) if selected else text
+        return f"[{text}]" if selected else text
 
     def grid(buttons, width):
         return [
@@ -2531,38 +2550,84 @@ def settings_menu(job):
             for index in range(0, len(buttons), width)
         ]
 
-    rows = [
-        [
-            button(mark("🎬 Video", job.mode == "video"), "video"),
-            button(mark("🎵 Audio", job.mode == "audio"), "audio"),
-        ]
-    ]
+    rows = []
 
-    if job.has_playlist and not job.playlist_only:
+    if job.step == "type":
+        row = []
+
+        if job.playlist_only or job.playlist or not job.info or job.info.get("heights"):
+            row.append(button("Video", "video"))
+
+        row.append(button("Audio", "audio"))
+
+        rows.append(row)
+
+        if job.has_playlist and not job.playlist_only:
+            rows.append([
+                button(mark("This video", not job.playlist), "single"),
+                button(mark("Whole playlist", job.playlist), "playlist"),
+            ])
+
+        rows.append([button("Cancel", "cancel")])
+
+        return Markup(rows)
+
+    if job.step == "quality":
+        if job.mode == "video":
+            rows.extend(
+                grid(
+                    [
+                        button(label, f"q:{value}")
+                        for value, label in quality_options(job)
+                    ],
+                    2,
+                )
+            )
+
+        else:
+            rows.append([button("Format", "noop")])
+
+            rows.extend(
+                grid(
+                    [
+                        button(mark(label, job.af == value), f"af:{value}")
+                        for value, label in AUDIO_FORMATS.items()
+                    ],
+                    2,
+                )
+            )
+
+            rows.append([button("Bitrate", "noop")])
+
+            rows.extend(
+                grid(
+                    [
+                        button(mark(label, job.aq == value), f"aq:{value}")
+                        for value, label in AUDIO_QUALITY.items()
+                    ],
+                    3,
+                )
+            )
+
+            rows.append([button("Next", "next")])
+
         rows.append([
-            button(mark("🎞 This video", not job.playlist), "single"),
-            button(mark("📚 Whole playlist", job.playlist), "playlist"),
+            button("Back", "back"),
+            button("Cancel", "cancel"),
         ])
 
+        return Markup(rows)
+
+    # Final step: Download.
     if job.mode == "video":
-        rows.append([button("— 📺 Quality —", "noop")])
-
-        rows.extend(
-            grid(
-                [
-                    button(mark(label, job.vq == value), f"q:{value}")
-                    for value, label in quality_options(job)
-                ],
-                2,
-            )
-        )
-
-        rows.append([button("— 📦 Format · Codec —", "noop")])
+        rows.append([button("Format", "noop")])
 
         rows.append([
             button(mark(label, job.vf == value), f"vf:{value}")
             for value, label in VIDEO_FORMATS.items()
         ])
+
+        rows.append([button("Codec", "noop")])
 
         rows.append([
             button(mark(label, job.vc == value), f"vc:{value}")
@@ -2570,49 +2635,21 @@ def settings_menu(job):
         ])
 
         rows.append([
-            button(mark("📺 As video", job.send_video == "video"), "sv:video"),
-            button(mark("📄 As file", job.send_video == "document"), "sv:document"),
+            button(mark("As video", job.send_video == "video"), "sv:video"),
+            button(mark("As file", job.send_video == "document"), "sv:document"),
         ])
 
     else:
-        rows.append([button("— 🎧 Audio format —", "noop")])
-
-        rows.extend(
-            grid(
-                [
-                    button(mark(label, job.af == value), f"af:{value}")
-                    for value, label in AUDIO_FORMATS.items()
-                ],
-                2,
-            )
-        )
-
-        rows.append([button("— 🔊 Bitrate —", "noop")])
-
-        rows.extend(
-            grid(
-                [
-                    button(mark(label, job.aq == value), f"aq:{value}")
-                    for value, label in AUDIO_QUALITY.items()
-                ],
-                3,
-            )
-        )
-
         rows.append([
-            button(mark("🎵 As audio", job.send_audio == "audio"), "sa:audio"),
-            button(mark("📄 As file", job.send_audio == "document"), "sa:document"),
+            button(mark("As audio", job.send_audio == "audio"), "sa:audio"),
+            button(mark("As file", job.send_audio == "document"), "sa:document"),
         ])
 
+    rows.append([button("Download", "start")])
+
     rows.append([
-        button(
-            "⬇ Download",
-            "start",
-        ),
-        button(
-            "✖ Cancel",
-            "cancel",
-        ),
+        button("Back", "back"),
+        button("Cancel", "cancel"),
     ])
 
     return Markup(rows)
@@ -2765,7 +2802,7 @@ async def expire_menu(job):
 
         with contextlib.suppress(Exception):
             await job.message.edit_text(
-                "⌛ This download menu has expired."
+                "This download menu has expired."
             )
 
 
@@ -2855,7 +2892,7 @@ async def probe_job(job):
 
         await edit_status(
             job,
-            "❌ YouTube took too long to answer. Please send the link again.",
+            "YouTube took too long to answer. Please send the link again.",
             final=True,
         )
 
@@ -2864,7 +2901,7 @@ async def probe_job(job):
 
         await edit_status(
             job,
-            "❌ Could not read this link.\n\n" + html.escape(str(exc)),
+            "Could not read this link.\n\n" + html.escape(str(exc)),
             final=True,
         )
 
@@ -2879,7 +2916,7 @@ async def probe_job(job):
 
         await edit_status(
             job,
-            f"❌ Could not read this link ({html.escape(type(exc).__name__)}).",
+            f"Could not read this link ({html.escape(type(exc).__name__)}).",
             final=True,
         )
 
@@ -2978,11 +3015,7 @@ async def receive_url(client, message):
 
     try:
         job.message = await message.reply_text(
-            (
-                "🔎 Reading the playlist…"
-                if playlist_only
-                else "🔎 Reading the available qualities…"
-            ),
+            "Processing",
             parse_mode=ParseMode.DISABLED,
             reply_markup=cancel_menu(job.key),
         )
@@ -3015,7 +3048,7 @@ async def request_cancel(job):
 
         await edit_status(
             job,
-            f"✖ Task #ID{job.key} cancelled.",
+            f"Task #ID{job.key} cancelled.",
             final=True,
         )
 
@@ -3080,10 +3113,27 @@ async def answer_callback(
 def apply_action(job, action):
     """Change one menu setting. True = changed, False = already selected,
     a string = refused (shown to the user), None = unknown action."""
-    if action in ("audio", "video"):
-        if job.mode == action:
+    if action == "back":
+        if job.step == "final":
+            job.step = "quality"
+
+        elif job.step == "quality":
+            job.step = "type"
+
+        else:
             return False
 
+        return True
+
+    if action == "next":
+        if job.step != "quality":
+            return False
+
+        job.step = "final"
+
+        return True
+
+    if action in ("audio", "video"):
         if (
             action == "video"
             and not job.playlist
@@ -3093,6 +3143,7 @@ def apply_action(job, action):
             return "This video has no video streams, only audio."
 
         job.mode = action
+        job.step = "quality"
 
         return True
 
@@ -3142,10 +3193,8 @@ def apply_action(job, action):
         if value not in values:
             return None
 
-        if job.vq == value:
-            return False
-
         job.vq = value
+        job.step = "final"
 
         return True
 
@@ -3245,6 +3294,12 @@ async def youtube_callback(client, query):
         )
 
     if action == "start":
+        if job.step != "final":
+            return await answer_callback(
+                query,
+                "Pick the options first.",
+            )
+
         if not await is_subscribed(client, query.from_user.id):
             return await answer_callback(
                 query,
