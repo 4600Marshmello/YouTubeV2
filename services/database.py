@@ -263,8 +263,10 @@ _ENV = {
     "log_channel":  config.LOG_CHANNEL,
     "force_sub":    config.FORCE_SUB_CHANNEL,
     "news_channel": config.NEWS_CHANNEL_URL,
+    "leech_dump_chat": config.LEECH_DUMP_CHAT,
 }
 _ENV_ADMINS = list(config.ADMIN_IDS)
+_ENV_HELPERS = list(config.HELPER_TOKENS)
 
 DEFAULT_NEWS_CHANNEL = config.NEWS_CHANNEL_URL
 _DEFAULTS = {"news_channel": DEFAULT_NEWS_CHANNEL}
@@ -299,6 +301,10 @@ def _apply() -> None:
 
     sudo = [int(u) for u in _data.get("sudo_users", [])]
     config.ADMIN_IDS[:] = _ENV_ADMINS + [u for u in sudo if u not in _ENV_ADMINS]
+
+    config.LEECH_DUMP_CHAT = _data.get("leech_dump_chat") or _ENV["leech_dump_chat"]
+    saved_tokens = [str(t) for t in _data.get("helper_tokens", [])]
+    config.HELPER_TOKENS[:] = _ENV_HELPERS + [t for t in saved_tokens if t not in _ENV_HELPERS]
 
 
 def _read_file() -> dict:
@@ -416,6 +422,51 @@ def remove_sudo_user(user_id: int) -> bool:
 
 def clear_sudo_users() -> None:
     _data["sudo_users"] = []
+    _apply()
+    _persist()
+
+
+# ── helper bot tokens (Hyper-DL) ─────────────────────────────────────────
+# Tokens from the HELPER_TOKENS environment variable are always kept; the ones below are the
+# tokens added from /botsettings. config.HELPER_TOKENS holds both (see _apply).
+
+def get_saved_helper_tokens() -> list[str]:
+    """Only the tokens added from the panel (not the ones from the environment)."""
+    return [str(t) for t in _data.get("helper_tokens", [])]
+
+
+def get_env_helper_tokens() -> list[str]:
+    return list(_ENV_HELPERS)
+
+
+def add_helper_tokens(tokens: list[str]) -> tuple[int, int]:
+    """Save new tokens. Returns (added, already_there)."""
+    saved = get_saved_helper_tokens()
+    added = dup = 0
+    for token in tokens:
+        if token in saved or token in _ENV_HELPERS:
+            dup += 1
+        else:
+            saved.append(token)
+            added += 1
+    _data["helper_tokens"] = saved
+    _apply()
+    _persist()
+    return added, dup
+
+
+def remove_helper_tokens(tokens) -> int:
+    """Remove panel-added tokens (any collection of token strings). Returns how many were removed."""
+    saved = get_saved_helper_tokens()
+    kept = [t for t in saved if t not in tokens]
+    _data["helper_tokens"] = kept
+    _apply()
+    _persist()
+    return len(saved) - len(kept)
+
+
+def clear_helper_tokens() -> None:
+    _data["helper_tokens"] = []
     _apply()
     _persist()
 

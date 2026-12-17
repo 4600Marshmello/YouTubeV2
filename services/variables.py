@@ -3,6 +3,7 @@ config.py — Env vars load karta hai.
 """
 
 import os
+import re
 
 from dotenv import load_dotenv
 
@@ -214,6 +215,12 @@ SESSION_DIR = os.environ.get("SESSION_DIR", ".")
 BOT_NAME = os.environ.get("BOT_NAME", "YT Downloader")
 NEWS_CHANNEL_URL = os.environ.get("NEWS_CHANNEL_URL", "https://t.me/shinchan_update")
 LOG_CHANNEL = _get_int("LOG_CHANNEL", 0)
+
+# ── Hyper-DL: helper bots (set from /botsettings -> Set Variables -> Helper Token) ─────
+# HELPER_TOKENS = "bot_token1 bot_token2 bot_token3 ..."  (separated by space, comma or new line)
+# Every helper bot must be an admin of LEECH_DUMP_CHAT.
+HELPER_TOKENS = [t for t in re.split(r"[\s,]+", os.environ.get("HELPER_TOKENS", "")) if t]
+LEECH_DUMP_CHAT = _get_int("LEECH_DUMP_CHAT", 0)
 FORCE_SUB_CHANNEL = _get_int("FORCE_SUB_CHANNEL", 0)
 THUMB_DIR = os.environ.get("THUMB_DIR", "thumbnails")
 
