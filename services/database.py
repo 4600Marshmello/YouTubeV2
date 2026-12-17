@@ -10,8 +10,10 @@ import os
 import time
 
 from motor.motor_asyncio import AsyncIOMotorClient
+from pymongo import ReturnDocument
 
 from services import variables as config
+from webapps import plans as plan_lib
 
 log = logging.getLogger("bot")
 
@@ -222,6 +224,35 @@ class Database:
         await self._db.settings.delete_one({"_id": self._cookies_id(platform)})
 
 
+    # ── orders: created by the pricing website (webapps/), decided here with Approve / Reject ──
+    async def get_order(self, order_id: str) -> dict | None:
+        if not self.enabled:
+            return None
+        return await self._db.orders.find_one({"order_id": order_id}, {"_id": 0})
+
+    async def decide_order(self, order_id: str, status: str, by: int) -> dict | None:
+        """pending -> `status`, in one atomic step: when two admins press a button at the same time
+        only one of them gets the order back, the other one gets None."""
+        if not self.enabled:
+            return None
+        now = time.time()
+        return await self._db.orders.find_one_and_update(
+            {"order_id": order_id, "status": "pending"},
+            {"$set": {"status": status, "updated_at": now, "resolved_at": now, "resolved_by": int(by)}},
+            return_document=ReturnDocument.AFTER,
+            projection={"_id": 0},
+        )
+
+    async def reopen_order(self, order_id: str, status: str) -> None:
+        """Put an order back to pending (used when granting the plan failed right after approving)."""
+        if not self.enabled:
+            return
+        await self._db.orders.update_one(
+            {"order_id": order_id, "status": status},
+            {"$set": {"status": "pending", "updated_at": time.time()},
+             "$unset": {"resolved_at": "", "resolved_by": ""}},
+        )
+
     # ── small named text values (e.g. the Cloudflare WARP account) ───────
     async def load_blob(self, name: str) -> str | None:
         if not self.enabled:
@@ -354,9 +385,11 @@ async def init() -> None:
     """Load saved settings (MongoDB first, then the JSON file) and apply them."""
     global _data
     _data = _read_file()
+    readable = not db.enabled           # True once we know the saved settings were really read
     if db.enabled:
         try:
             saved = await db.load_settings()
+            readable = True
             if saved:
                 _data = saved
             elif _data:
@@ -364,6 +397,8 @@ async def init() -> None:
         except Exception as exc:
             log.warning("Could not load settings from MongoDB: %s", exc)
     _apply()
+    if readable:
+        seed_plans()                    # first run only; never when MongoDB could not be read (it would overwrite)
     log.info("Bot settings loaded (%d saved value(s)).", len(_data))
 
 
@@ -503,6 +538,43 @@ def remove_timed_premium(user_id: int) -> bool:
 def is_timed_premium(user_id: int) -> bool:
     end = _premium_map().get(str(user_id))
     return bool(end) and float(end) > time.time()
+
+
+def extend_timed_premium(user_id: int, seconds: int) -> float:
+    """Grant `seconds` of premium ON TOP of what the user has left (a purchase never shortens it).
+    Uses set_timed_premium; returns the new end time."""
+    left = max(0.0, float(_premium_map().get(str(user_id), 0) or 0) - time.time())
+    return set_timed_premium(user_id, int(seconds + left))
+
+
+# ── pricing plans (shared with the website: webapps/store.py reads this same settings document) ──
+
+def get_plans() -> list[dict]:
+    """Valid plans in the admin's order."""
+    return plan_lib.normalize_plans(_data.get(plan_lib.SETTINGS_KEY))
+
+
+def save_plans(plans: list[dict]) -> None:
+    """Save the plans in the order given (renumbered 1, 2, 3 ...). The website sees it within seconds."""
+    clean = [p for p in (plan_lib.normalize_plan(raw, i) for i, raw in enumerate(plans)) if p]
+    _data[plan_lib.SETTINGS_KEY] = plan_lib.renumber(clean)[:plan_lib.MAX_PLANS]
+    _persist()
+
+
+def reset_plans() -> None:
+    """Back to the three example plans."""
+    save_plans(plan_lib.default_plans())
+
+
+def seed_plans() -> bool:
+    """First run: save the three example plans. Does nothing once the key exists (an admin who
+    deleted every plan keeps an empty list)."""
+    if plan_lib.SETTINGS_KEY in _data:
+        return False
+    reset_plans()
+    log.info("Pricing: saved the %d example plans (edit them in /botsettings -> Set Variables -> Pricing).",
+             len(_data[plan_lib.SETTINGS_KEY]))
+    return True
 
 
 # ═════════════════════════════════════════════════════════════════════════════

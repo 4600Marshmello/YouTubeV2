@@ -211,6 +211,15 @@ YT_PLAYER_CLIENTS = os.environ.get("YT_PLAYER_CLIENTS", "").strip()
 # repeating that RPC too often triggers a FLOOD_WAIT from Telegram.
 SESSION_DIR = os.environ.get("SESSION_DIR", ".")
 
+# ── Pricing website (webapps/) and the /plans command ───────────────────
+# WEB_SECRET   signs the links /plans gives out. It must be the SAME value in the website's
+#              environment (use 16+ random characters). Empty = /plans is switched off.
+# WEB_BASE_URL public https address of the website, e.g. https://pricing.example.com (no path).
+# WEB_LINK_TTL_HOURS  how long a link from /plans stays valid (1-168, default 24).
+WEB_SECRET = os.environ.get("WEB_SECRET", "").strip()
+WEB_BASE_URL = os.environ.get("WEB_BASE_URL", "").strip().rstrip("/")
+WEB_LINK_TTL_HOURS = max(1, min(168, _get_int("WEB_LINK_TTL_HOURS", 24)))
+
 # ── Misc ────────────────────────────────────────────────────────────────
 BOT_NAME = os.environ.get("BOT_NAME", "YT Downloader")
 NEWS_CHANNEL_URL = os.environ.get("NEWS_CHANNEL_URL", "https://t.me/shinchan_update")

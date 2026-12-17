@@ -61,6 +61,7 @@ HELP_TEXT = sc(
     "/start — welcome message\n"
     "/help — this message\n"
     "/privacy — privacy policy\n"
+    "/plans — premium plans and pricing\n"
     "/usersetting — manage your video thumbnail\n"
     "/stats — bot stats (admin only)\n"
     "/broadcast — broadcast a message (admin only)\n"
@@ -77,6 +78,25 @@ PRIVACY_TEXT = sc(
 )
 
 BTN_USERSETTING = "ᴜꜱᴇʀꜱᴇᴛᴛɪɴɢ"
+
+# ── plans / pricing website ───────────────────────────────────────────────
+BTN_PLANS = "💎 ᴏᴘᴇɴ ᴘʀɪᴄɪɴɢ"
+
+PLANS_TEXT = sc(
+    "Premium plans\n\n"
+    "Tap the button below to see the plans and buy one. The link is made for you, so the page "
+    "knows your Telegram ID - no signup needed. It works for {hours} hours.\n\n"
+    "{status}"
+)
+PLANS_STATUS_NONE = sc("You have no active plan.")
+PLANS_STATUS_ACTIVE = sc("Your premium is active: {left} left.")
+PLANS_OFF = sc("The pricing page is not available right now.")
+
+ORDER_ALREADY = sc("This order was already handled ({status}).")
+ORDER_APPROVED_ADMIN = sc("✅ Approved by {admin}. Premium: {left} left.")
+ORDER_REJECTED_ADMIN = sc("❌ Rejected by {admin}.")
+ORDER_APPROVED_USER = sc("✅ Your {plan} plan is active. Premium time left: {left}.")
+ORDER_REJECTED_USER = sc("❌ Your order {order} for the {plan} plan was not approved.")
 
 INVALID_LINK = sc("That doesn't look like a valid YouTube link. Please send a proper YouTube URL.")
 
