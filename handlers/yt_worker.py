@@ -1154,13 +1154,45 @@ def _backoff(attempt):
     )
 
 
-def get_options(clients=None, parallel=True, use_cookies=True, quick=False):
-    cache_directory = ROOT / "yt_cache"
+def cache_directory_path():
+    """yt-dlp cache shared by all tasks (solved YouTube JS challenges, player data).
 
-    cache_directory.mkdir(
-        mode=0o700,
-        exist_ok=True,
-    )
+    It used to live inside each task folder and was deleted after every task, so every
+    link spent ~25 s solving the same JavaScript challenges again. Kept here, only the
+    first task after a YouTube player update pays that cost."""
+    configured = str(getattr(config, "YTDLP_CACHE_DIR", "") or "").strip()
+
+    folder = Path(
+        configured
+        or os.path.join(str(getattr(config, "SESSION_DIR", ".") or "."), "yt_cache")
+    ).expanduser().resolve()
+
+    try:
+        folder.mkdir(
+            mode=0o700,
+            parents=True,
+            exist_ok=True,
+        )
+
+        probe = folder / f".write_test_{os.getpid()}"
+        probe.write_text("ok")
+        probe.unlink(missing_ok=True)
+
+        return folder
+
+    except OSError:
+        fallback = ROOT / "yt_cache"
+
+        fallback.mkdir(
+            mode=0o700,
+            exist_ok=True,
+        )
+
+        return fallback
+
+
+def get_options(clients=None, parallel=True, use_cookies=True, quick=False):
+    cache_directory = cache_directory_path()
 
     retries = max(
         1,
