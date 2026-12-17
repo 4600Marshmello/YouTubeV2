@@ -71,7 +71,7 @@ PROBE_SLOTS = asyncio.Semaphore(
     max(2, config.MAX_CONCURRENT_DOWNLOADS * 2)
 )
 
-PROBE_TIMEOUT = 240
+PROBE_TIMEOUT = 420
 
 JOBS = {}
 ACTIVE = set()
@@ -509,6 +509,9 @@ class Job:
     entries: list = None
     playlist_title: str = ""
     playlist_total: int = 0
+
+    # Proxy (position in YTDLP_PROXY) that last reached YouTube for this task.
+    proxy_index: object = None
 
     item_index: int = 0
     total_items: int = 0
@@ -1793,6 +1796,10 @@ async def download_item(
     if not multi and job.info:
         extra["clients"] = job.info.get("clients") or []
         extra["duration"] = job.info.get("duration") or 0
+        extra["use_cookies"] = bool(job.info.get("use_cookies", True))
+
+    if job.proxy_index is not None:
+        extra["proxy_index"] = job.proxy_index
 
     try:
         result = await run_worker(
@@ -1805,6 +1812,9 @@ async def download_item(
         )
 
         job.check()
+
+        if isinstance(result.get("proxy_index"), int):
+            job.proxy_index = result["proxy_index"]
 
         filename = result.get("filename") or ""
 
@@ -2727,6 +2737,9 @@ async def probe_job(job):
                     )
 
                 job.info = result
+
+                if isinstance(result.get("proxy_index"), int):
+                    job.proxy_index = result["proxy_index"]
 
                 heights = result.get("heights") or []
 
