@@ -82,6 +82,10 @@ REENCODE_H264 = _get_bool("REENCODE_H264", False)
 # this height; above it (1440p / 4K) they are just merged. 0 = never convert, 99999 = always.
 REENCODE_MAX_HEIGHT = _get_int("REENCODE_MAX_HEIGHT", 1080)
 DOWNLOAD_DIR = os.environ.get("DOWNLOAD_DIR", "downloads")
+
+# yt-dlp cache shared by all downloads (solved YouTube JavaScript challenges). Keeping it saves
+# ~25 s per link. Empty = SESSION_DIR/yt_cache.
+YTDLP_CACHE_DIR = os.environ.get("YTDLP_CACHE_DIR", "").strip()
 COOKIES_FILE = os.environ.get("COOKIES_FILE", "cookies.txt")
 
 # One cookies file per platform (set from /botsettings -> Set Variables -> Cookies).
