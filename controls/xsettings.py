@@ -3,6 +3,8 @@ plugins/xsettings.py — every command and handler that is not /botsettings or /
 
   /start, /help, /privacy      start screen (+ the Usersetting button and its Back), help, privacy,
                                the Force Sub "check" button
+  /plans                       button with the user's signed link to the pricing website (webapps/);
+                               the Approve / Reject buttons of new orders are answered here too
   /stats, /broadcast           admin commands (ADMIN_IDS only)
   any other /command           removed from the chat
 
@@ -11,11 +13,14 @@ plugins/xsettings.py — every command and handler that is not /botsettings or /
 """
 
 import asyncio
+import html
 import logging
 import os
+import time
 from contextlib import suppress
 
 from pyrogram import Client, filters
+from pyrogram.enums import ParseMode
 from pyrogram.errors import MessageNotModified, RPCError
 from pyrogram.types import (
     CallbackQuery,
@@ -24,11 +29,14 @@ from pyrogram.types import (
     Message,
 )
 
+from services import database as store
 from services import telegram as messages
 from services import telegram as panel
 from services import variables as config
-from services.database import db
+from services.database import db, is_staff
 from services.telegram import enforce, is_subscribed
+from webapps import links as web_links
+from webapps import plans as plan_lib
 from controls.bsetting import admin_filter
 from controls.usetting import _usersetting_keyboard, _usersetting_text
 
@@ -115,6 +123,108 @@ async def privacy_cmd(client: Client, message: Message):
 
 
 # ═════════════════════════════════════════════════════════════════════════════
+#  /plans and the order buttons (pricing website, see webapps/)
+# ═════════════════════════════════════════════════════════════════════════════
+
+@Client.on_message(filters.command("plans") & filters.private)
+async def plans_cmd(client: Client, message: Message):
+    # No Force Sub check here on purpose: premium users skip it, so a user who is blocked by it must
+    # still be able to open the page and buy a plan.
+    user = message.from_user
+    if not user:
+        return
+    if not (config.WEB_SECRET and config.WEB_BASE_URL.lower().startswith(("https://", "http://"))):
+        await panel.show(client, message, messages.PLANS_OFF, panel.back_keyboard())
+        return
+
+    url = web_links.build_url(
+        config.WEB_BASE_URL, config.WEB_SECRET, user.id, ttl=config.WEB_LINK_TTL_HOURS * 3600
+    )
+    end = store.get_timed_premium().get(user.id)
+    status = (
+        messages.PLANS_STATUS_ACTIVE.format(left=plan_lib.format_left(end - time.time()))
+        if end else messages.PLANS_STATUS_NONE
+    )
+    markup = InlineKeyboardMarkup([
+        [InlineKeyboardButton(messages.BTN_PLANS, url=url)],
+        [InlineKeyboardButton(messages.BTN_BACK, callback_data="start:home")],
+    ])
+    await panel.show(
+        client, message,
+        messages.PLANS_TEXT.format(hours=config.WEB_LINK_TTL_HOURS, status=status),
+        markup,
+    )
+
+
+@Client.on_callback_query(filters.regex(r"^ord:(ok|no):(ORD-[A-F0-9]{10})$"))
+async def order_decision_cb(client: Client, query: CallbackQuery):
+    """Approve / Reject under a new-order message that the website sent to the admins."""
+    admin = query.from_user
+    if not admin or not is_staff(admin.id):
+        await query.answer(messages.NOT_ADMIN, show_alert=True)
+        return
+    if not db.enabled:
+        await query.answer("MongoDB is not configured, so orders cannot be handled.", show_alert=True)
+        return
+
+    verdict, order_id = query.matches[0].group(1), query.matches[0].group(2)
+    new_status = "paid" if verdict == "ok" else "rejected"
+    name = html.escape(admin.first_name or str(admin.id))
+
+    try:
+        order = await db.decide_order(order_id, new_status, admin.id)     # pending -> paid / rejected, atomically
+    except Exception as exc:
+        log.warning("Order %s: could not be updated (%s)", order_id, type(exc).__name__)
+        await query.answer("Database error. Please try again.", show_alert=True)
+        return
+
+    if order is None:                                    # already handled by another admin (or unknown)
+        current = None
+        with suppress(Exception):
+            current = await db.get_order(order_id)
+        if not current:
+            await query.answer("This order no longer exists.", show_alert=True)
+            return
+        await query.answer(messages.ORDER_ALREADY.format(status=current.get("status")), show_alert=True)
+        with suppress(Exception):
+            await query.message.edit_text(
+                plan_lib.order_summary_html(current, f"Status: {html.escape(str(current.get('status')))}"),
+                parse_mode=ParseMode.HTML,
+            )
+        return
+
+    if new_status == "paid":
+        try:
+            seconds = int(order.get("duration_seconds") or 0)
+            if seconds <= 0:
+                raise ValueError("no duration")
+            end = store.extend_timed_premium(int(order["user_id"]), seconds)    # adds to the time left
+        except Exception as exc:
+            log.error("Order %s: the plan could not be granted (%s)", order_id, type(exc).__name__)
+            with suppress(Exception):
+                await db.reopen_order(order_id, "paid")
+            await query.answer("The plan could not be granted. The order is pending again.", show_alert=True)
+            return
+        left = plan_lib.format_left(end - time.time())
+        status_line = messages.ORDER_APPROVED_ADMIN.format(admin=name, left=left)
+        user_text = messages.ORDER_APPROVED_USER.format(plan=order["plan_name"], left=left)
+        toast = "✅ Approved."
+    else:
+        status_line = messages.ORDER_REJECTED_ADMIN.format(admin=name)
+        user_text = messages.ORDER_REJECTED_USER.format(order=order_id, plan=order["plan_name"])
+        toast = "❌ Rejected."
+
+    log.info("Order %s %s by %s", order_id, new_status, admin.id)
+    with suppress(MessageNotModified):
+        await query.message.edit_text(
+            plan_lib.order_summary_html(order, status_line), parse_mode=ParseMode.HTML, reply_markup=None
+        )
+    await query.answer(toast)
+    with suppress(Exception):                            # the buyer may have blocked the bot
+        await client.send_message(int(order["user_id"]), user_text, parse_mode=ParseMode.DISABLED)
+
+
+# ═════════════════════════════════════════════════════════════════════════════
 #  /stats, /broadcast (admins)
 # ═════════════════════════════════════════════════════════════════════════════
 
@@ -178,7 +288,7 @@ async def broadcast_denied(client: Client, message: Message):
 # Any other /command (typo, old command, ...) has no screen: it is just removed from the chat.
 # Commands handled elsewhere are excluded; /cancel and /cancel_<id> clean up after themselves.
 _HANDLED_COMMANDS = [
-    "start", "help", "privacy", "usersetting", "usersettings",
+    "start", "help", "privacy", "plans", "usersetting", "usersettings",
     "botsettings", "botsetting", "bsetting", "bsettings", "stats", "broadcast",
 ]
 

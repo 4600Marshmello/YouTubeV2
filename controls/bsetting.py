@@ -5,7 +5,7 @@ Flow
 ----
   /botsettings          → main panel   (Set Channel, Set Variables, Maintenance, Close)
   Set Channel           → Log Channel / Force Sub / News Channel / Back
-  Set Variables         → Cookies / Sudo / Premium User / Helper Token / Back
+  Set Variables         → Cookies / Sudo / Premium User / Helper Token / Pricing / Back
   Log / News Channel    → Variable + Description + Current Value  (SET / RESET / BACK)
   Force Sub             → same, plus CUSTOM MESSAGE / CUSTOM BUTTON
   Cookies               → YouTube / Instagram / Facebook / Pinterest Cookies / Back
@@ -16,6 +16,8 @@ Flow
                           (SET "ID 7d" / REMOVE / BACK)
   Helper Token          → Hyper-DL guide + Add Tokens / Remove Token / View Tokens / Verify Tokens /
                           Leech Dump Chat / Reset Tokens / Back
+  Pricing               → the plans of the pricing website and /plans: list, ADD PLAN, edit a field,
+                          ENABLE / DISABLE, UP / DOWN, DELETE, RESET (back to the example plans)
   Maintenance           → True / Back  (True = bot under maintenance)
 
 Saved values live in helpers/settings_store.py and are applied on top of config.py, so
@@ -67,6 +69,7 @@ from services import telegram as panel
 from services.database import DEFAULT_NEWS_CHANNEL, is_staff
 from services.telegram import channel, int_or_str, parse_buttons
 from services.telegram import sc as _sc
+from webapps import plans as plan_lib
 
 log = logging.getLogger("bot")
 
@@ -257,7 +260,7 @@ def _settings_keyboard() -> InlineKeyboardMarkup:
 
 _SET_VARIABLES_TEXT = (
     "Variable: SET_VARIABLES\n\n"
-    "Description: Manage the cookies, sudo users, premium users and helper tokens of this bot.\n\n"
+    "Description: Manage the cookies, sudo users, premium users, helper tokens and pricing plans of this bot.\n\n"
     "Choose the variable you want to set."
 )
 
@@ -273,6 +276,7 @@ def _vars_keyboard() -> InlineKeyboardMarkup:
         [_btn("ꜱᴜᴅᴏ",          "bset:view:sudo")],
         [_btn("ᴘʀᴇᴍɪᴜᴍ ᴜꜱᴇʀ", "bset:pview")],
         [_btn("ʜᴇʟᴘᴇʀ ᴛᴏᴋᴇɴ",  "bset:hview")],
+        [_btn("ᴘʀɪᴄɪɴɢ",       "bset:plview")],
         [_btn("ʙᴀᴄᴋ",          "bset:back")],
     ])
 
@@ -559,6 +563,326 @@ async def _input_premium(message: Message, key: str, value: str) -> None:
         result + "\n\n" + _premium_text(),
         reply_markup=_premium_keyboard(), quote=True,
     )
+
+
+# ── Pricing screens (Set Variables → Pricing) ────────────────────────────────
+# Pricing            → one button per plan + ADD PLAN / RESET / BACK
+# <plan>             → NAME / PRICE / CURRENCY / DURATION / FEATURES / BADGE, ENABLE / DISABLE,
+#                      UP / DOWN, DELETE, BACK
+# The plans are saved in the settings store (key "plans", see services/database.py). The pricing
+# website (webapps/) reads that same document, so changes show up there within a few seconds.
+# Plan names and features are the admin's own text, so these screens are sent as plain text.
+
+_PRICING_ACTIONS = {
+    "plview", "pladd", "plopen", "plfld", "pltog", "plup", "pldn", "pldel", "pldelok", "plreset", "plresetok",
+}
+
+# user_id -> (plan id, field) the admin is typing a new value for
+_plan_ctx: dict[int, tuple[str, str]] = {}
+
+# field -> (button label, variable, description, what to send)
+_PLAN_FIELDS: dict[str, tuple[str, str, str, str]] = {
+    "name":     ("ɴᴀᴍᴇ",     "PLAN_NAME",     "Name shown on the plan card.",
+                 "Send the new name (up to 30 characters).\n\nExample: Pro"),
+    "price":    ("ᴘʀɪᴄᴇ",    "PLAN_PRICE",    "Price of the plan, in the plan's currency.",
+                 "Send the new price.\n\nExample: 299 or 149.50"),
+    "currency": ("ᴄᴜʀʀᴇɴᴄʏ", "PLAN_CURRENCY", "3-letter currency code. Default: INR.",
+                 "Send the currency code.\n\nExample: INR, USD or EUR"),
+    "duration": ("ᴅᴜʀᴀᴛɪᴏɴ", "PLAN_DURATION", "How long premium lasts after the plan is approved (same format as Premium User).",
+                 "Send the time.\n\nExample: 30d\n\nTime units: m = minutes, h = hours, d = days, w = weeks, mo = months, y = years."),
+    "features": ("ꜰᴇᴀᴛᴜʀᴇꜱ", "PLAN_FEATURES", "Lines listed on the plan card (one feature per line, up to 10).",
+                 "Send the features, one per line.\n\nExample:\nSkips the Force Sub check\nWorks during maintenance\n\nSend none to clear them."),
+    "badge":    ("ʙᴀᴅɢᴇ",    "PLAN_BADGE",    "Small label on the card, like Popular. A plan with a badge is highlighted on the website.",
+                 "Send the badge text (up to 20 characters).\n\nExample: Popular\n\nSend none to remove it."),
+}
+
+_PLAN_ADD_HINT = (
+    "Variable: PLAN_ADD\n\n"
+    "Description: Add a new plan. It starts enabled; add its features and badge afterwards.\n\n"
+    "Send:  Name | Price | Duration\n"
+    "A 4th part sets the currency (default INR).\n\n"
+    "Example: Gold | 499 | 60d\n"
+    "Example: Gold | 9.99 | 30d | USD\n\n"
+    "Time units: m = minutes, h = hours, d = days, w = weeks, mo = months, y = years.\n\n"
+    "Your message is deleted as soon as it is read."
+)
+
+
+def _plan(plan_id: str) -> dict | None:
+    return next((p for p in store.get_plans() if p["id"] == plan_id), None)
+
+
+def _plan_summary(p: dict) -> str:
+    return (
+        f"{p['order']}. {p['name']} - {p['price']} {p['currency']} / {p['duration']} "
+        f"[{_on_off(p['enabled'])}]" + (" (EXAMPLE)" if p["example"] else "")
+    )
+
+
+def _web_note() -> str:
+    if not config.WEB_BASE_URL or not config.WEB_SECRET:
+        return "not ready - set WEB_BASE_URL and WEB_SECRET (until then /plans is off)"
+    return config.WEB_BASE_URL
+
+
+def _pricing_text() -> str:
+    plans = store.get_plans()
+    current = "\n".join(_plan_summary(p) for p in plans) if plans else "none"
+    return (
+        "Variable: PRICING_PLANS\n\n"
+        "Description: The plans shown on the pricing website and in /plans. Changes appear on the "
+        "website within a few seconds. Plans marked EXAMPLE are placeholders: change them.\n\n"
+        f"Current Value:\n{current}\n\n"
+        f"Website: {_web_note()}\n\n"
+        "Choose an action below."
+    )
+
+
+def _pricing_keyboard() -> InlineKeyboardMarkup:
+    plans = store.get_plans()
+    rows = [
+        [InlineKeyboardButton(f"{'✅' if p['enabled'] else '⛔'} {p['name']}", callback_data=f"bset:plopen:{p['id']}")]
+        for p in plans
+    ]
+    if len(plans) < plan_lib.MAX_PLANS:
+        rows.append([_btn("ᴀᴅᴅ ᴘʟᴀɴ", "bset:pladd")])
+    rows.append([_btn("ʀᴇꜱᴇᴛ", "bset:plreset")])
+    rows.append([_btn("ʙᴀᴄᴋ", "bset:setvar")])
+    return InlineKeyboardMarkup(rows)
+
+
+def _pricing_input_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[_btn("ʙᴀᴄᴋ", "bset:plview")]])
+
+
+def _plan_field_value(p: dict, field: str) -> str:
+    if field == "features":
+        return "\n" + "\n".join(f"• {f}" for f in p["features"]) if p["features"] else "none"
+    if field == "price":
+        return str(p["price"])
+    return _fmt(p[field])
+
+
+def _plan_text(plan_id: str) -> str:
+    p = _plan(plan_id)
+    if not p:
+        return _pricing_text()
+    plans = store.get_plans()
+    seconds = plan_lib.parse_duration(p["duration"]) or 0
+    lines = [
+        f"ID: {p['id']}",
+        f"Name: {p['name']}",
+        f"Price: {p['price']} {p['currency']}",
+        f"Duration: {p['duration']} ({plan_lib.format_duration(seconds)})",
+        f"Badge: {_fmt(p['badge'])}",
+        f"Status: {'ENABLED' if p['enabled'] else 'DISABLED'}",
+        f"Position: {p['order']} of {len(plans)}",
+        "Features:" + (("\n" + "\n".join(f"• {f}" for f in p["features"])) if p["features"] else " none"),
+    ]
+    if p["example"]:
+        lines.append("\nThis is an EXAMPLE plan: change it before you use it.")
+    return (
+        "Variable: PLAN\n\n"
+        "Description: Tap a field to change it. DISABLE hides the plan from the website and from buyers.\n\n"
+        "Current Value:\n" + "\n".join(lines) + "\n\n"
+        "Choose an action below."
+    )
+
+
+def _plan_keyboard(plan_id: str) -> InlineKeyboardMarkup:
+    p = _plan(plan_id)
+    rows = [
+        [_btn(_PLAN_FIELDS["name"][0], f"bset:plfld:{plan_id}:name"),
+         _btn(_PLAN_FIELDS["price"][0], f"bset:plfld:{plan_id}:price")],
+        [_btn(_PLAN_FIELDS["currency"][0], f"bset:plfld:{plan_id}:currency"),
+         _btn(_PLAN_FIELDS["duration"][0], f"bset:plfld:{plan_id}:duration")],
+        [_btn(_PLAN_FIELDS["features"][0], f"bset:plfld:{plan_id}:features"),
+         _btn(_PLAN_FIELDS["badge"][0], f"bset:plfld:{plan_id}:badge")],
+        [_btn("ᴅɪꜱᴀʙʟᴇ" if (p and p["enabled"]) else "ᴇɴᴀʙʟᴇ", f"bset:pltog:{plan_id}")],
+        [_btn("▲ ᴜᴘ", f"bset:plup:{plan_id}"), _btn("▼ ᴅᴏᴡɴ", f"bset:pldn:{plan_id}")],
+        [_btn("ᴅᴇʟᴇᴛᴇ", f"bset:pldel:{plan_id}")],
+        [_btn("ʙᴀᴄᴋ", "bset:plview")],
+    ]
+    return InlineKeyboardMarkup(rows)
+
+
+def _plan_field_prompt(plan_id: str, field: str) -> str:
+    p = _plan(plan_id)
+    _, var, desc, hint = _PLAN_FIELDS[field]
+    return (
+        f"Variable: {var}\n\n"
+        f"Description: {desc}\n\n"
+        f"Current Value: {_plan_field_value(p, field) if p else 'none'}\n\n"
+        f"{hint}\n\n"
+        "Your message is deleted as soon as it is read."
+    )
+
+
+def _plan_confirm(text: str, ok_data: str, back_data: str) -> tuple[str, InlineKeyboardMarkup]:
+    return text, InlineKeyboardMarkup([[_btn("ᴄᴏɴꜰɪʀᴍ", ok_data)], [_btn("ʙᴀᴄᴋ", back_data)]])
+
+
+async def _edit_plain(query: CallbackQuery, text: str, markup: InlineKeyboardMarkup) -> None:
+    with suppress(MessageNotModified):
+        await query.message.edit_text(text, reply_markup=markup, parse_mode=ParseMode.DISABLED)
+
+
+async def _pricing_action(query: CallbackQuery, action: str, key: str | None) -> None:
+    """Every bset:pl* button (the callback has already left any half-finished Set)."""
+    user_id = query.from_user.id
+    plan_id, _, field = (key or "").partition(":")
+    where = (query.message.chat.id, query.message.id, None)
+
+    if action == "plview":
+        await _edit_plain(query, _pricing_text(), _pricing_keyboard())
+        await query.answer()
+        return
+
+    if action == "pladd":
+        if len(store.get_plans()) >= plan_lib.MAX_PLANS:
+            await query.answer(f"At most {plan_lib.MAX_PLANS} plans. Delete one first.", show_alert=True)
+            return
+        _pending[user_id] = "plan_add"
+        _prompt[user_id] = where
+        await _edit_plain(query, _PLAN_ADD_HINT, _pricing_input_keyboard())
+        await query.answer()
+        return
+
+    if action == "plreset":
+        text, markup = _plan_confirm(
+            "Variable: PRICING_PLANS\n\nReset to the three example plans (Basic, Pro, Ultra)? "
+            "Every plan you have now is replaced. Orders that were already placed are not affected.",
+            "bset:plresetok", "bset:plview",
+        )
+        await _edit_plain(query, text, markup)
+        await query.answer()
+        return
+
+    if action == "plresetok":
+        store.reset_plans()
+        await _edit_plain(query, "Plans reset to the examples.\n\n" + _pricing_text(), _pricing_keyboard())
+        await query.answer("Plans reset.")
+        return
+
+    plan = _plan(plan_id)
+    if not plan:
+        await _edit_plain(query, "That plan no longer exists.\n\n" + _pricing_text(), _pricing_keyboard())
+        await query.answer()
+        return
+
+    if action == "plopen":
+        await _edit_plain(query, _plan_text(plan_id), _plan_keyboard(plan_id))
+        await query.answer()
+        return
+
+    if action == "plfld":
+        if field not in _PLAN_FIELDS:
+            await query.answer()
+            return
+        _pending[user_id] = "plan_edit"
+        _plan_ctx[user_id] = (plan_id, field)
+        _prompt[user_id] = where
+        await _edit_plain(
+            query, _plan_field_prompt(plan_id, field),
+            InlineKeyboardMarkup([[_btn("ʙᴀᴄᴋ", f"bset:plopen:{plan_id}")]]),
+        )
+        await query.answer()
+        return
+
+    plans = store.get_plans()
+    index = next(i for i, p in enumerate(plans) if p["id"] == plan_id)
+
+    if action == "pltog":
+        plans[index]["enabled"] = not plans[index]["enabled"]
+        store.save_plans(plans)
+        await _edit_plain(query, _plan_text(plan_id), _plan_keyboard(plan_id))
+        await query.answer("Plan enabled." if plans[index]["enabled"] else "Plan disabled.")
+        return
+
+    if action in ("plup", "pldn"):
+        other = index - 1 if action == "plup" else index + 1
+        if not 0 <= other < len(plans):
+            await query.answer("Already first." if action == "plup" else "Already last.")
+            return
+        plans[index], plans[other] = plans[other], plans[index]
+        store.save_plans(plans)
+        await _edit_plain(query, _plan_text(plan_id), _plan_keyboard(plan_id))
+        await query.answer("Moved.")
+        return
+
+    if action == "pldel":
+        text, markup = _plan_confirm(
+            f"Variable: PLAN\n\nDelete the plan {plan['name']}? Orders that were already placed are not affected.",
+            f"bset:pldelok:{plan_id}", f"bset:plopen:{plan_id}",
+        )
+        await _edit_plain(query, text, markup)
+        await query.answer()
+        return
+
+    if action == "pldelok":
+        store.save_plans([p for p in plans if p["id"] != plan_id])
+        await _edit_plain(query, f"Plan {plan['name']} deleted.\n\n" + _pricing_text(), _pricing_keyboard())
+        await query.answer("Plan deleted.")
+        return
+
+    await query.answer()
+
+
+async def _input_plan(client: Client, message: Message, key: str, value: str) -> None:
+    """Admin typed a new plan (plan_add) or the new value of one field (plan_edit).
+
+    The typed message is deleted after reading and the Set prompt is edited into the result. A value that
+    is not valid keeps the prompt open with the reason, so the admin can simply send it again."""
+    user_id = message.from_user.id
+    chat_id = message.chat.id
+    prompt = _prompt.get(user_id)
+
+    with suppress(Exception):
+        await message.delete()
+
+    def finish() -> None:
+        _pending.pop(user_id, None)
+        _prompt.pop(user_id, None)
+        _plan_ctx.pop(user_id, None)
+
+    if key == "plan_add":
+        plans = store.get_plans()
+        plan, error = plan_lib.parse_new_plan(value, plans)
+        if error:
+            await _show_in_prompt(client, chat_id, prompt, f"⚠️ {error}\n\n{_PLAN_ADD_HINT}", _pricing_input_keyboard())
+            return
+        plans.append(plan)
+        store.save_plans(plans)
+        finish()
+        await _show_in_prompt(client, chat_id, prompt, f"✅ Plan {plan['name']} added.\n\n" + _plan_text(plan["id"]),
+                              _plan_keyboard(plan["id"]))
+        return
+
+    ctx = _plan_ctx.get(user_id)
+    plan = _plan(ctx[0]) if ctx else None
+    if not ctx or not plan:
+        finish()
+        await _show_in_prompt(client, chat_id, prompt, "That plan no longer exists.\n\n" + _pricing_text(), _pricing_keyboard())
+        return
+
+    plan_id, field = ctx
+    new_value, error = plan_lib.validate_field(field, value)
+    if error:
+        await _show_in_prompt(
+            client, chat_id, prompt, f"⚠️ {error}\n\n" + _plan_field_prompt(plan_id, field),
+            InlineKeyboardMarkup([[_btn("ʙᴀᴄᴋ", f"bset:plopen:{plan_id}")]]),
+        )
+        return
+
+    plans = store.get_plans()
+    for p in plans:
+        if p["id"] == plan_id:
+            p[field] = new_value
+            p["example"] = False                 # the admin has worked on it: no longer a placeholder
+    store.save_plans(plans)
+    finish()
+    await _show_in_prompt(client, chat_id, prompt, f"✅ {field.capitalize()} updated.\n\n" + _plan_text(plan_id),
+                          _plan_keyboard(plan_id))
 
 
 # ── Helper Token screens (Hyper-DL) ──────────────────────────────────────────
@@ -1331,6 +1655,11 @@ async def botsettings_callback(client: Client, query: CallbackQuery) -> None:
         await query.answer()
         return
 
+    # ── Pricing → plan list / plan screen / edit a field / enable / reorder / delete / reset ───
+    if action in _PRICING_ACTIONS:
+        await _pricing_action(query, action, key)
+        return
+
     # ── Helper Token → Add / Remove / View / Verify / Leech Dump Chat / Reset / Back ───
     if action == "hview":
         await _edit_panel(query, _helper_text(), _helper_keyboard())
@@ -1606,6 +1935,8 @@ async def pending_input(client: Client, message: Message) -> None:
         await _input_premium(message, key, value)
     elif key in ("helper_add", "helper_remove", "helper_dump"):
         await _input_helper(client, message, key, value)
+    elif key in ("plan_add", "plan_edit"):
+        await _input_plan(client, message, key, value)
     elif key == "sudo":
         _pending.pop(user_id, None)
         await _input_sudo(message, value)
