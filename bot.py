@@ -8,6 +8,7 @@ import shutil
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 
 # Python 3.14 no longer creates an event loop automatically, and Pyrogram
 # grabs one at import time. Create it BEFORE importing pyrogram.
@@ -443,6 +444,297 @@ def _build_pooled_save_file(sessions: int, stock_save_file):
     return save_file
 
 
+# ═════════════════════════════════════════════════════════════════════════════
+#  Cloudflare WARP: a free outgoing IP for yt-dlp
+#
+#  YouTube blocks most datacenter IPs (Render, Koyeb ...). wgcf registers a free WARP account and
+#  writes its WireGuard profile; wireproxy runs that tunnel completely in user space (no root, no
+#  TUN device, no NET_ADMIN) and exposes it as a local SOCKS5 proxy. yt-dlp then reaches YouTube
+#  from a Cloudflare IP. The account is kept in MongoDB, so a redeploy reuses it.
+# ═════════════════════════════════════════════════════════════════════════════
+
+_WARP = {
+    "process": None,      # running wireproxy
+    "task": None,         # supervisor
+    "folder": "",
+    "binary": "",
+    "profile": "",
+    "endpoint": "",
+    "proxy": "",
+    "log": None,
+}
+
+# Cloudflare's WARP endpoints; the same servers answer on UDP 2408, 500, 1701 and 4500.
+_WARP_ENDPOINTS = (
+    "engage.cloudflareclient.com:2408",
+    "162.159.192.1:2408",
+    "162.159.193.1:2408",
+    "162.159.192.1:500",
+    "162.159.192.1:4500",
+    "162.159.192.1:1701",
+)
+
+_WARP_TRACE_URL = "https://www.cloudflare.com/cdn-cgi/trace"
+
+
+async def _warp_exec(*args, cwd=None, timeout=60):
+    """Run a helper program; returns (exit code, combined output). Never raises."""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *args,
+            cwd=cwd,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+    except OSError as exc:
+        return -1, str(exc)
+    try:
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout)
+    except asyncio.TimeoutError:
+        with suppress(ProcessLookupError):
+            proc.kill()
+        await proc.wait()
+        return -1, "timeout"
+    return proc.returncode, (out or b"").decode("utf-8", "ignore")
+
+
+def _warp_write(path: str, text: str) -> None:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(text)
+    os.chmod(path, 0o600)
+
+
+async def _warp_account(folder: str, wgcf: str, fresh: bool) -> bool:
+    """Make sure folder/wgcf-account.toml exists (restored from MongoDB, or newly registered)."""
+    account = os.path.join(folder, "wgcf-account.toml")
+
+    if fresh:
+        with suppress(OSError):
+            os.remove(account)
+    elif not os.path.isfile(account):
+        saved = None
+        with suppress(Exception):
+            saved = await db.load_blob("warp_account")
+        if saved:
+            _warp_write(account, saved)
+            log.info("WARP: account restored from the database")
+
+    if os.path.isfile(account):
+        return True
+
+    code, out = await _warp_exec(wgcf, "register", "--accept-tos", cwd=folder, timeout=90)
+    if code != 0 or not os.path.isfile(account):
+        log.warning("WARP: account registration failed: %s", " ".join(out.split())[-300:])
+        return False
+
+    os.chmod(account, 0o600)
+    with suppress(Exception):
+        with open(account, encoding="utf-8") as fh:
+            await db.save_blob("warp_account", fh.read())
+    log.info("WARP: new free account registered")
+    return True
+
+
+async def _warp_profile(folder: str, wgcf: str):
+    """WireGuard profile text of the WARP account, or None."""
+    profile = os.path.join(folder, "wgcf-profile.conf")
+    for fresh in (False, True):
+        if not await _warp_account(folder, wgcf, fresh):
+            continue
+        with suppress(OSError):
+            os.remove(profile)
+        code, out = await _warp_exec(wgcf, "generate", cwd=folder, timeout=90)
+        if code == 0 and os.path.isfile(profile):
+            with open(profile, encoding="utf-8") as fh:
+                text = fh.read()
+            if "[Interface]" in text and "[Peer]" in text:
+                return text
+        log.warning("WARP: profile generation failed: %s%s", " ".join(out.split())[-300:],
+                    "" if fresh else " - registering a new account")
+    return None
+
+
+def _warp_config(profile: str, endpoint: str, port: int) -> str:
+    lines = []
+    for line in profile.splitlines():
+        if re.match(r"\s*Endpoint\s*=", line, re.I):
+            line = f"Endpoint = {endpoint}"
+        lines.append(line)
+    return "\n".join(lines).rstrip() + f"\n\n[Socks5]\nBindAddress = 127.0.0.1:{port}\n"
+
+
+async def _warp_stop_process(proc) -> None:
+    if proc is None or proc.returncode is not None:
+        return
+    with suppress(ProcessLookupError):
+        proc.terminate()
+    try:
+        await asyncio.wait_for(proc.wait(), 5)
+    except asyncio.TimeoutError:
+        with suppress(ProcessLookupError):
+            proc.kill()
+        await proc.wait()
+
+
+async def _warp_check(proxy: str, port: int):
+    """Short description of the WARP exit ("ip ..., colo ...") when traffic really goes through WARP."""
+    curl = shutil.which("curl")
+    if not curl:
+        try:
+            _, writer = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", port), 3)
+            writer.close()
+            with suppress(Exception):
+                await writer.wait_closed()
+            return "proxy port open (curl missing, exit not verified)"
+        except Exception:
+            return None
+    code, out = await _warp_exec(curl, "-sS", "--max-time", "6", "-x", proxy, _WARP_TRACE_URL, timeout=10)
+    if code != 0 or not re.search(r"^warp=(on|plus)\s*$", out, re.M):
+        return None
+    ip = re.search(r"^ip=(\S+)", out, re.M)
+    colo = re.search(r"^colo=(\S+)", out, re.M)
+    return f"exit IP {ip.group(1) if ip else '?'}, data centre {colo.group(1) if colo else '?'}"
+
+
+async def _warp_up() -> bool:
+    """Start wireproxy on the first WARP endpoint that really carries traffic."""
+    port = config.WARP_SOCKS_PORT
+    proxy = f"socks5h://127.0.0.1:{port}"
+    endpoints = [config.WARP_ENDPOINT] if config.WARP_ENDPOINT else list(_WARP_ENDPOINTS)
+    if _WARP["endpoint"] in endpoints:                  # the one that worked last time first
+        endpoints.remove(_WARP["endpoint"])
+        endpoints.insert(0, _WARP["endpoint"])
+
+    conf = os.path.join(_WARP["folder"], "wireproxy.conf")
+    log_path = os.path.join(_WARP["folder"], "wireproxy.log")
+
+    for endpoint in endpoints:
+        _warp_write(conf, _warp_config(_WARP["profile"], endpoint, port))
+        if _WARP["log"] is not None:
+            with suppress(Exception):
+                _WARP["log"].close()
+        _WARP["log"] = open(log_path, "wb")
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                _WARP["binary"], "-c", conf,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=_WARP["log"],
+                stderr=asyncio.subprocess.STDOUT,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            log.warning("WARP: wireproxy could not be started: %s", exc)
+            return False
+
+        status = None
+        deadline = time.monotonic() + 12
+        while time.monotonic() < deadline and proc.returncode is None:
+            await asyncio.sleep(1)
+            status = await _warp_check(proxy, port)
+            if status:
+                break
+
+        if status and proc.returncode is None:
+            _WARP.update(process=proc, endpoint=endpoint, proxy=proxy)
+            log.info("WARP: connected through %s - %s", endpoint, status)
+            return True
+
+        await _warp_stop_process(proc)
+        tail = ""
+        with suppress(OSError):
+            with open(log_path, "rb") as fh:
+                tail = " ".join(fh.read()[-400:].decode("utf-8", "ignore").split())
+        log.warning("WARP: endpoint %s carried no traffic%s", endpoint, f" ({tail})" if tail else "")
+
+    return False
+
+
+async def _warp_supervise() -> None:
+    """Restart wireproxy when it exits or stops carrying traffic."""
+    failures = 0
+    last_check = time.monotonic()
+    while True:
+        try:
+            await asyncio.sleep(15)
+            proc = _WARP["process"]
+            alive = proc is not None and proc.returncode is None
+            if alive and time.monotonic() - last_check < 300:
+                continue
+            last_check = time.monotonic()
+            if alive and await _warp_check(_WARP["proxy"], config.WARP_SOCKS_PORT):
+                failures = 0
+                continue
+            failures += 1
+            if alive and failures < 2:
+                continue
+            log.warning("WARP: tunnel is down - reconnecting")
+            await _warp_stop_process(proc)
+            _WARP["process"] = None
+            if await _warp_up():
+                failures = 0
+            else:
+                await asyncio.sleep(min(300, 30 * failures))
+        except asyncio.CancelledError:
+            return
+        except Exception as exc:
+            log.warning("WARP supervisor error: %r", exc)
+
+
+async def _warp_setup() -> None:
+    """WARP_PROXY=auto: use WARP when no YTDLP_PROXY is set; on: add it after YTDLP_PROXY; off: never."""
+    mode = config.WARP_PROXY
+    if mode == "off":
+        return
+
+    configured = [item for item in re.split(r"[,\s]+", config.YTDLP_PROXY or "") if item]
+    if configured and mode != "on":
+        log.info("WARP: not started - YTDLP_PROXY is set (WARP_PROXY=on adds WARP as an extra proxy)")
+        return
+
+    wgcf, wireproxy = shutil.which("wgcf"), shutil.which("wireproxy")
+    if not wgcf or not wireproxy:
+        log.warning("WARP: wgcf / wireproxy are not installed - rebuild the Docker image. "
+                    "yt-dlp connects to YouTube directly.")
+        return
+
+    folder = os.path.join(config.SESSION_DIR, "warp")
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+
+    profile = await _warp_profile(folder, wgcf)
+    if not profile:
+        log.warning("WARP: no WireGuard profile - yt-dlp connects to YouTube directly.")
+        return
+
+    _WARP.update(folder=folder, binary=wireproxy, profile=profile)
+
+    if not await _warp_up():
+        log.warning("WARP: no endpoint carried traffic (this host may block outgoing UDP). "
+                    "yt-dlp connects to YouTube directly; set YTDLP_PROXY instead.")
+        return
+
+    value = ",".join(configured + [_WARP["proxy"]])
+    os.environ["YTDLP_PROXIES"] = value
+    os.environ["YTDLP_PROXY"] = value
+    config.YTDLP_PROXY = value
+    log.info("WARP: yt-dlp now reaches YouTube through Cloudflare WARP%s",
+             " (after the YTDLP_PROXY proxies)" if configured else "")
+
+    _WARP["task"] = asyncio.create_task(_warp_supervise())
+
+
+async def _warp_shutdown() -> None:
+    task = _WARP.get("task")
+    if task is not None and not task.done():
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    await _warp_stop_process(_WARP.get("process"))
+    if _WARP.get("log") is not None:
+        with suppress(Exception):
+            _WARP["log"].close()
+
+
 _TEMP_NAME = re.compile(r"^[0-9a-f]{32}(\.|_parts$)")
 
 
@@ -526,6 +818,14 @@ async def main() -> None:
     await init_settings()      # settings saved from /botsettings
     await restore_cookies()    # cookies uploaded earlier come back after a restart
 
+    # Free Cloudflare WARP exit IP for yt-dlp (before the YouTube handler is registered).
+    try:
+        await asyncio.wait_for(_warp_setup(), 240)
+    except asyncio.TimeoutError:
+        log.warning("WARP: setup took too long - yt-dlp connects to YouTube directly.")
+    except Exception as exc:
+        log.warning("WARP: setup failed (%r) - yt-dlp connects to YouTube directly.", exc)
+
     _log_tgcrypto()
     if config.TG_UPLOAD_SESSIONS >= 1:
         Client.save_file = _build_pooled_save_file(config.TG_UPLOAD_SESSIONS, Client.save_file)
@@ -577,6 +877,7 @@ async def main() -> None:
         await idle()
     finally:
         await bot.stop()
+        await _warp_shutdown()
         await runner.cleanup()
 
 
