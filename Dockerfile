@@ -37,13 +37,13 @@ ARG WIREPROXY_VERSION=1.1.3
 RUN set -eu; \
     arch="${TARGETARCH:-$(dpkg --print-architecture)}"; \
     case "$arch" in amd64|arm64) ;; *) arch=amd64 ;; esac; \
-    if curl -fsSL --retry 3 -o /usr/local/bin/wgcf \
+    if curl -fsSL --connect-timeout 20 --max-time 300 --retry 4 --retry-delay 3 --retry-all-errors -o /usr/local/bin/wgcf \
         "https://github.com/ViRb3/wgcf/releases/download/v${WGCF_VERSION}/wgcf_${WGCF_VERSION}_linux_${arch}"; then \
         chmod 755 /usr/local/bin/wgcf; \
     else \
         rm -f /usr/local/bin/wgcf; echo "WARNING: wgcf download failed"; \
     fi; \
-    if curl -fsSL --retry 3 -o /tmp/wireproxy.tar.gz \
+    if curl -fsSL --connect-timeout 20 --max-time 300 --retry 4 --retry-delay 3 --retry-all-errors -o /tmp/wireproxy.tar.gz \
         "https://github.com/windtf/wireproxy/releases/download/v${WIREPROXY_VERSION}/wireproxy_linux_${arch}.tar.gz" \
         && tar -xzf /tmp/wireproxy.tar.gz -C /usr/local/bin wireproxy; then \
         chmod 755 /usr/local/bin/wireproxy; \
