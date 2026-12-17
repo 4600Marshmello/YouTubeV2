@@ -520,6 +520,11 @@ class Job:
     # Proxy (position in YTDLP_PROXY) that last reached YouTube for this task.
     proxy_index: object = None
 
+    # The probe's raw yt-dlp extraction (JSON bytes) and when it was made (time.monotonic()):
+    # the download processes it directly instead of extracting the video a second time.
+    probe_info: bytes = None
+    probe_info_at: float = 0.0
+
     item_index: int = 0
     total_items: int = 0
 
@@ -1847,6 +1852,34 @@ async def download_item(
     if job.proxy_index is not None:
         extra["proxy_index"] = job.proxy_index
 
+    probe_info, job.probe_info = job.probe_info, None
+
+    reuse = int(getattr(config, "YTDLP_INFO_REUSE_SECONDS", 1800) or 0)
+
+    if (
+        probe_info
+        and not multi
+        and not job.playlist
+        and url == job.url
+        and time.monotonic() - job.probe_info_at < reuse
+    ):
+        try:
+            await asyncio.to_thread(
+                (folder / "probe_info.json").write_bytes,
+                probe_info,
+            )
+
+            extra["info_file"] = "probe_info.json"
+
+        except OSError as exc:
+            log.warning(
+                "Task %s: probe data could not be handed over (%s) - full extraction.",
+                job.key,
+                type(exc).__name__,
+            )
+
+    del probe_info
+
     try:
         result = await run_worker(
             job,
@@ -2786,6 +2819,14 @@ async def probe_job(job):
 
                 if isinstance(result.get("proxy_index"), int):
                     job.proxy_index = result["proxy_index"]
+
+                if result.get("info_file") == "probe_info.json":
+                    with contextlib.suppress(OSError):
+                        job.probe_info = await asyncio.to_thread(
+                            (root / "probe_info.json").read_bytes
+                        )
+
+                        job.probe_info_at = time.monotonic()
 
                 heights = result.get("heights") or []
 

@@ -12,11 +12,17 @@ import time
 
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 
 import yt_dlp
 
 from yt_dlp.cookies import YoutubeDLCookieJar
-from yt_dlp.utils import DownloadError
+from yt_dlp.utils import DownloadError, update_url_query
+
+try:
+    from yt_dlp.utils import LazyList
+except ImportError:  # very old yt-dlp
+    LazyList = None
 
 
 from services import variables as config
@@ -29,6 +35,15 @@ JOB = {}
 ROOT = None
 COOKIE_FILE = None
 NODE_PATH = None
+
+# File in the task folder that carries the probe's extraction to the download worker.
+PROBE_INFO_NAME = "probe_info.json"
+
+# Fragment size used to rebuild ranged DASH ("dashy") fragment lists from stored probe data.
+DASHY_FRAGMENT_SIZE = 10 * MIB
+
+# True when yt-dlp's preprocessed-player cache was switched on for this worker.
+PLAYER_CACHE = False
 
 # Proxy used by the current attempt ("" = direct connection) and its position in proxy_list().
 ACTIVE_PROXY = ""
@@ -1189,6 +1204,113 @@ def cache_directory_path():
         )
 
         return fallback
+
+
+def _player_cache_files():
+    folder = cache_directory_path() / "challenge-solver"
+
+    try:
+        return [
+            path
+            for path in folder.iterdir()
+            if path.is_file() and path.name.startswith("player")
+        ]
+
+    except OSError:
+        return []
+
+
+def prune_player_cache(keep=4):
+    """yt-dlp never removes old preprocessed players; keep only the newest few."""
+    files = []
+
+    for path in _player_cache_files():
+        with contextlib.suppress(OSError):
+            files.append((path.stat().st_mtime, path))
+
+    files.sort(reverse=True)
+
+    for _, path in files[keep:]:
+        with contextlib.suppress(OSError):
+            path.unlink()
+
+
+def enable_player_cache():
+    """Switch on yt-dlp's own cache of the preprocessed YouTube player.
+
+    The EJS challenge solver sends the whole player script (~2-3 MB) to Node and has it
+    preprocessed on every run - that is the ~25 s "Solving JS challenges". yt-dlp can keep the
+    preprocessed player in its cache directory and reuse it, but ships with this switched off
+    (no clean-up of old players). It is switched on here and old players are pruned, so only
+    the first link after a YouTube player update pays the full cost."""
+    global PLAYER_CACHE
+
+    if not getattr(config, "YTDLP_PLAYER_CACHE", True):
+        return
+
+    try:
+        from yt_dlp.extractor.youtube.jsc._builtin.ejs import EJSBaseJCP
+
+    except Exception:
+        diagnostic("Preprocessed player cache unavailable in this yt-dlp version.")
+        return
+
+    if not hasattr(EJSBaseJCP, "_ENABLE_PREPROCESSED_PLAYER_CACHE"):
+        diagnostic("Preprocessed player cache unavailable in this yt-dlp version.")
+        return
+
+    classes = [EJSBaseJCP]
+
+    with contextlib.suppress(Exception):
+        classes.extend(EJSBaseJCP.__subclasses__())
+
+    for cls in classes:
+        with contextlib.suppress(Exception):
+            cls._ENABLE_PREPROCESSED_PLAYER_CACHE = True
+
+    PLAYER_CACHE = True
+
+    prune_player_cache()
+
+    diagnostic(
+        f"Preprocessed player cache enabled ({len(_player_cache_files())} cached player(s))."
+    )
+
+
+def disable_player_cache():
+    """Back to yt-dlp's default after a solver failure, and drop the cached players."""
+    global PLAYER_CACHE
+
+    with contextlib.suppress(Exception):
+        from yt_dlp.extractor.youtube.jsc._builtin.ejs import EJSBaseJCP
+
+        classes = [EJSBaseJCP]
+
+        with contextlib.suppress(Exception):
+            classes.extend(EJSBaseJCP.__subclasses__())
+
+        for cls in classes:
+            with contextlib.suppress(Exception):
+                cls._ENABLE_PREPROCESSED_PLAYER_CACHE = False
+
+    for path in _player_cache_files():
+        with contextlib.suppress(OSError):
+            path.unlink()
+
+    PLAYER_CACHE = False
+
+
+def _challenge_failure(error):
+    text = (
+        full_error_text(error)
+        + " "
+        + " ".join(DIAGNOSTIC_WARNINGS[-10:])
+    ).lower()
+
+    return (
+        ("challenge" in text or "solver" in text or "jsc" in text)
+        and any(word in text for word in ("fail", "error", "unable", "invalid"))
+    )
 
 
 def get_options(clients=None, parallel=True, use_cookies=True, quick=False):
@@ -2400,7 +2522,287 @@ def _video_output(video, audio, video_path, audio_path):
     return output, quality, reencode
 
 
-def _download_with_clients(url, clients, parallel, cookies=True):
+class NotSerializable(Exception):
+    pass
+
+
+def _plain(value, path):
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+
+    if isinstance(value, dict):
+        return {
+            str(key): _plain(item, f"{path}.{key}")
+            for key, item in value.items()
+            if not str(key).startswith("__")
+        }
+
+    if isinstance(value, (list, tuple, set)) or (
+        LazyList is not None and isinstance(value, LazyList)
+    ):
+        return [_plain(item, path + "[]") for item in value]
+
+    raise NotSerializable(path)
+
+
+def _plain_fragments(fmt):
+    """Fragment list as plain JSON. yt-dlp builds "dashy" fragments lazily (a callable);
+    those are rebuilt here as 10 MB range requests on the format URL, which is what they are."""
+    fragments = fmt.get("fragments")
+
+    if isinstance(fragments, (list, tuple)) or (
+        LazyList is not None and isinstance(fragments, LazyList)
+    ):
+        return _plain(list(fragments), "fragments")
+
+    url = fmt.get("url")
+    size = int(positive_number(fmt.get("filesize")))
+
+    if (fragments is not None and not callable(fragments)) or not url or not size:
+        raise NotSerializable(f"format {fmt.get('format_id')}: fragments")
+
+    return [
+        {
+            "url": update_url_query(
+                url,
+                {"range": f"{start}-{min(start + DASHY_FRAGMENT_SIZE, size) - 1}"},
+            ),
+        }
+        for start in range(0, size, DASHY_FRAGMENT_SIZE)
+    ]
+
+
+def save_probe_info(info, clients, cookies, dashy, url):
+    """Store the probe's raw extraction so the download can skip a second extraction.
+
+    Returns the file name, or "" when the data cannot be stored safely (the download then
+    extracts again, exactly as before)."""
+    if not getattr(config, "YTDLP_INFO_REUSE_SECONDS", 1800):
+        return ""
+
+    try:
+        formats = []
+
+        for fmt in info.get("formats") or []:
+            plain = _plain(
+                {key: value for key, value in fmt.items() if key != "fragments"},
+                f"format {fmt.get('format_id')}",
+            )
+
+            if fmt.get("fragments") is not None or (
+                fmt.get("protocol") == "http_dash_segments"
+                and not fmt.get("fragment_base_url")
+            ):
+                plain["fragments"] = _plain_fragments(fmt)
+
+            formats.append(plain)
+
+        stored = {}
+
+        for key, value in info.items():
+            if (
+                key.startswith("__")
+                or key in (
+                    "formats",
+                    "automatic_captions",
+                    "requested_formats",
+                    "requested_downloads",
+                    "requested_subtitles",
+                    "entries",
+                )
+            ):
+                continue
+
+            try:
+                stored[key] = _plain(value, key)
+
+            except NotSerializable:
+                diagnostic(f"Probe data: field {key} not stored.")
+
+        stored["formats"] = formats
+
+        data = json.dumps(
+            {
+                "meta": {
+                    "version": 1,
+                    "created": time.time(),
+                    "url": url,
+                    "proxy": ACTIVE_PROXY,
+                    "proxy_index": PROXY_INDEX,
+                    "clients": list(clients),
+                    "use_cookies": bool(cookies and COOKIE_FILE),
+                    "dashy": bool(dashy),
+                },
+                "info": stored,
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+
+    except NotSerializable as exc:
+        diagnostic(f"Probe data not reusable ({exc}); the download will extract again.")
+        return ""
+
+    except (TypeError, ValueError) as exc:
+        diagnostic(f"Probe data not reusable ({type(exc).__name__}); the download will extract again.")
+        return ""
+
+    if len(data) > 24 * MIB:
+        diagnostic("Probe data too large to store; the download will extract again.")
+        return ""
+
+    path = ROOT / PROBE_INFO_NAME
+
+    try:
+        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+
+        with os.fdopen(descriptor, "w", encoding="utf-8") as output:
+            output.write(data)
+
+    except OSError as exc:
+        diagnostic(f"Probe data could not be written ({type(exc).__name__}); the download will extract again.")
+        return ""
+
+    diagnostic(f"Probe data stored for the download ({len(data) // 1024} KB).")
+
+    return PROBE_INFO_NAME
+
+
+def _earliest_expiry(info):
+    times = []
+
+    for fmt in info.get("formats") or []:
+        query = parse_qs(urlparse(str(fmt.get("url") or "")).query)
+
+        value = (query.get("expire") or [""])[0]
+
+        if value.isdigit():
+            times.append(int(value))
+
+    return min(times) if times else 0
+
+
+def load_probe_info(url):
+    """(info, meta) stored by the probe of this task when it can be reused safely, else None."""
+    name = str(JOB.get("info_file") or "")
+
+    if name != PROBE_INFO_NAME:
+        return None
+
+    path = ROOT / PROBE_INFO_NAME
+
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+
+    except (OSError, ValueError):
+        diagnostic("Stored probe data unreadable - extracting again.")
+        return None
+
+    finally:
+        with contextlib.suppress(OSError):
+            path.unlink()
+
+    meta = data.get("meta") or {}
+    info = data.get("info") or {}
+
+    reason = None
+
+    limit = int(getattr(config, "YTDLP_INFO_REUSE_SECONDS", 1800) or 0)
+
+    age = time.time() - float(meta.get("created") or 0)
+
+    proxies = proxy_list()
+    index = meta.get("proxy_index")
+
+    expiry = _earliest_expiry(info)
+
+    if meta.get("version") != 1 or not info.get("formats"):
+        reason = "unknown format"
+    elif meta.get("url") != url:
+        reason = "different link"
+    elif limit <= 0 or age > limit or age < -60:
+        reason = f"older than {limit} s"
+    elif expiry and expiry - time.time() < 600:
+        reason = "stream URLs about to expire"
+    elif not isinstance(index, int) or not 0 <= index < len(proxies) or proxies[index] != meta.get("proxy"):
+        reason = "proxy changed"
+    elif meta.get("use_cookies") and not COOKIE_FILE:
+        reason = "cookies changed"
+    elif bool(meta.get("dashy")) != (fragment_connections() > 1):
+        reason = "connection mode changed"
+
+    if reason:
+        diagnostic(f"Stored probe data not used ({reason}) - extracting again.")
+        return None
+
+    return info, meta
+
+
+def download_from_probe(url):
+    """Download straight from the probe's extraction: no second webpage / player / JS challenge.
+    Returns the result, or None to fall back to a full extraction."""
+    stored = load_probe_info(url)
+
+    if not stored:
+        return None
+
+    info, meta = stored
+
+    use_proxy(proxy_list(), meta["proxy_index"])
+
+    clients = [str(item) for item in meta.get("clients") or []]
+    cookies = bool(meta.get("use_cookies"))
+
+    warnings_before = len(DIAGNOSTIC_WARNINGS)
+    errors_before = len(DIAGNOSTIC_ERRORS)
+
+    diagnostic("Reusing the probe's extraction - no second YouTube extraction.")
+
+    try:
+        result = _download_with_clients(
+            url,
+            clients,
+            bool(meta.get("dashy")),
+            cookies,
+            preloaded=info,
+        )
+
+        result["proxy_index"] = PROXY_INDEX
+
+        return result
+
+    except Exception as exc:
+        text = (
+            full_error_text(exc)
+            if isinstance(exc, DownloadError)
+            else str(exc)
+        )
+
+        if isinstance(exc, WorkerError) and (
+            _fatal_failure(text)
+            or text.startswith("Skipped:")
+        ):
+            raise
+
+        warning(
+            "Reusing the probe's extraction failed "
+            f"({sanitize(text, 200) or type(exc).__name__}) - extracting again."
+        )
+
+        # A rejected reuse (expired URLs, other exit IP) must not count as an IP block
+        # or change the error shown for the full extraction.
+        del DIAGNOSTIC_WARNINGS[warnings_before:]
+        del DIAGNOSTIC_ERRORS[errors_before:]
+
+        clean_partials()
+
+        STREAM_TOTALS.clear()
+        STREAM_DONE.clear()
+
+        return None
+
+
+def _download_with_clients(url, clients, parallel, cookies=True, preloaded=None):
     global LAST_PROGRESS
 
     selected = []
@@ -2522,10 +2924,18 @@ def _download_with_clients(url, clients, parallel, cookies=True):
     )
 
     with yt_dlp.YoutubeDL(options) as ydl:
-        info = ydl.extract_info(
-            url,
-            download=True,
-        )
+        if preloaded is not None:
+            # Same processing yt-dlp runs after its own extraction, on the probe's result.
+            info = ydl.process_ie_result(
+                preloaded,
+                download=True,
+            )
+
+        else:
+            info = ydl.extract_info(
+                url,
+                download=True,
+            )
 
         if info and live_filter(info):
             raise WorkerError(
@@ -2705,6 +3115,11 @@ def download_media(url):
         int(getattr(config, "DOWNLOAD_ATTEMPTS", 3)),
     )
 
+    reused = download_from_probe(url)
+
+    if reused is not None:
+        return reused
+
     modes = [True, False] if fragment_connections() > 1 else [False]
 
     last_error = None
@@ -2861,18 +3276,17 @@ def probe_media(url):
 
     yt-dlp's default client set is tried first; when it only returns a low-quality stream
     (the "single 360p" case) the next client sets are tried and the richest result is kept.
-    When every client fails through one connection, the next proxy (YTDLP_PROXY list) is used."""
+    When every client fails through one connection, the next proxy (YTDLP_PROXY list) is used.
+
+    The probe uses exactly the extractor settings of the download (same clients, cookies,
+    proxy, js runtime and "dashy" formats) and keeps yt-dlp's raw extraction, so the download
+    can process that same result instead of extracting a second time."""
     best = None
+    best_info = None
+    best_cookies = False
     failures = []
 
-    def probe_selector(context):
-        usable = usable_formats(context.get("formats") or [])
-
-        if usable:
-            yield max(
-                usable,
-                key=lambda fmt: positive_number(fmt.get("tbr")),
-            )
+    dashy = fragment_connections() > 1
 
     proxies, order = proxy_order()
 
@@ -2886,12 +3300,11 @@ def probe_media(url):
 
             tracker.start()
 
-            options = get_options(clients, parallel=False, use_cookies=cookies, quick=True)
+            options = get_options(clients, parallel=True, use_cookies=cookies, quick=True)
 
             options.update(
                 {
                     "skip_download": True,
-                    "format": probe_selector,
                     "ignore_no_formats_error": True,
                 }
             )
@@ -2900,10 +3313,30 @@ def probe_media(url):
 
             try:
                 with yt_dlp.YoutubeDL(options) as ydl:
+                    # process=False: the extractor's own result, before yt-dlp's format
+                    # selection - exactly what the download would process.
                     info = ydl.extract_info(
                         url,
                         download=False,
+                        process=False,
                     )
+
+                    hops = 0
+
+                    while (
+                        info
+                        and info.get("_type") in ("url", "url_transparent")
+                        and info.get("url")
+                        and hops < 3
+                    ):
+                        hops += 1
+
+                        info = ydl.extract_info(
+                            info["url"],
+                            download=False,
+                            process=False,
+                            ie_key=info.get("ie_key"),
+                        )
 
             except DownloadError as exc:
                 text = full_error_text(exc)
@@ -2944,6 +3377,8 @@ def probe_media(url):
 
             if best is None or summary["max_height"] > best["max_height"]:
                 best = summary
+                best_info = info
+                best_cookies = cookies
 
             if best["max_height"] > 360:
                 break
@@ -2963,6 +3398,16 @@ def probe_media(url):
         "Qualities offered: "
         + ", ".join(f"{item['height']}p" for item in best["heights"])
         + f" (client: {candidate_label(best['clients'], best['use_cookies'])})"
+    )
+
+    use_proxy(proxies, best["proxy_index"])
+
+    best["info_file"] = save_probe_info(
+        best_info,
+        best["clients"],
+        best_cookies,
+        dashy,
+        url,
     )
 
     return best
@@ -3124,6 +3569,8 @@ def main():
 
         verify_dependencies()
 
+        enable_player_cache()
+
         COOKIE_FILE = prepare_cookies()
 
         proxies = proxy_list()
@@ -3137,24 +3584,45 @@ def main():
             "operation"
         )
 
-        if operation == "playlist":
-            result = playlist_entries(
-                JOB["url"]
-            )
+        handlers = {
+            "playlist": playlist_entries,
+            "probe": probe_media,
+            "download": download_media,
+        }
 
-        elif operation == "probe":
-            result = probe_media(
-                JOB["url"]
-            )
-
-        elif operation == "download":
-            result = download_media(
-                JOB["url"]
-            )
-
-        else:
+        if operation not in handlers:
             raise WorkerError(
                 "Unknown worker operation."
+            )
+
+        try:
+            result = handlers[operation](
+                JOB["url"]
+            )
+
+        except Exception as exc:
+            if not (PLAYER_CACHE and _challenge_failure(exc)):
+                raise
+
+            # The cached preprocessed player was rejected: drop it and run once more with
+            # yt-dlp's default behaviour.
+            warning(
+                "JS challenge solving failed with the cached player - "
+                "clearing the player cache and retrying once."
+            )
+
+            disable_player_cache()
+
+            if operation == "download":
+                clean_partials()
+
+                STREAM_TOTALS.clear()
+                STREAM_DONE.clear()
+
+            JOB.pop("info_file", None)
+
+            result = handlers[operation](
+                JOB["url"]
             )
 
         emit(
