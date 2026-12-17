@@ -5,7 +5,7 @@ Flow
 ----
   /botsettings          → main panel   (Set Channel, Set Variables, Maintenance, Close)
   Set Channel           → Log Channel / Force Sub / News Channel / Back
-  Set Variables         → Cookies / Sudo / Premium User / Back
+  Set Variables         → Cookies / Sudo / Premium User / Helper Token / Back
   Log / News Channel    → Variable + Description + Current Value  (SET / RESET / BACK)
   Force Sub             → same, plus CUSTOM MESSAGE / CUSTOM BUTTON
   Cookies               → YouTube / Instagram / Facebook / Pinterest Cookies / Back
@@ -14,6 +14,8 @@ Flow
   Sudo                  → sudo users: permanent, full admin access (SET / RESET / BACK)
   Premium User          → timed premium users: skip Force Sub + work during maintenance
                           (SET "ID 7d" / REMOVE / BACK)
+  Helper Token          → Hyper-DL guide + Add Tokens / Remove Token / View Tokens / Verify Tokens /
+                          Leech Dump Chat / Reset Tokens / Back
   Maintenance           → True / Back  (True = bot under maintenance)
 
 Saved values live in helpers/settings_store.py and are applied on top of config.py, so
@@ -255,7 +257,7 @@ def _settings_keyboard() -> InlineKeyboardMarkup:
 
 _SET_VARIABLES_TEXT = (
     "Variable: SET_VARIABLES\n\n"
-    "Description: Manage the cookies, sudo users and premium users of this bot.\n\n"
+    "Description: Manage the cookies, sudo users, premium users and helper tokens of this bot.\n\n"
     "Choose the variable you want to set."
 )
 
@@ -270,6 +272,7 @@ def _vars_keyboard() -> InlineKeyboardMarkup:
         [_btn("ᴄᴏᴏᴋɪᴇꜱ",       "bset:cookies")],
         [_btn("ꜱᴜᴅᴏ",          "bset:view:sudo")],
         [_btn("ᴘʀᴇᴍɪᴜᴍ ᴜꜱᴇʀ", "bset:pview")],
+        [_btn("ʜᴇʟᴘᴇʀ ᴛᴏᴋᴇɴ",  "bset:hview")],
         [_btn("ʙᴀᴄᴋ",          "bset:back")],
     ])
 
@@ -555,6 +558,222 @@ async def _input_premium(message: Message, key: str, value: str) -> None:
     await message.reply_text(
         result + "\n\n" + _premium_text(),
         reply_markup=_premium_keyboard(), quote=True,
+    )
+
+
+# ── Helper Token screens (Hyper-DL) ──────────────────────────────────────────
+# Helper Token → Add Tokens / Remove Token / View Tokens / Verify Tokens / Leech Dump Chat /
+#                Reset Tokens / Back
+
+_HELPER_GUIDE = (
+    "⚡️ H Y P E R - D L   G U I D E\n\n"
+    "□ Variable:\n"
+    "    HELPER_TOKENS = \"\"\n"
+    "    • Format : bot_token1 bot_token2 bot_token3... ♾\n\n"
+    "□ Requirements:\n"
+    "     1. Make sure all the Bot Tokens are Admin in LEECH_DUMP_CHAT\n"
+    "     2. LEECH_DUMP_CHAT is mandatory for this to work\n"
+    "     3. It is Hyper Download, not for Upload\n"
+    "     4. Same Bot Token can be Used in multiple bots for Helper Bot, not for any other Bot !\n\n"
+    "□ Mechanism:\n"
+    "   \n"
+    "It works on Multi Part Download via All Bot Token, with Load Balancing to concurrent "
+    "download to increase Speed, 8 Bot Tokens increase upto 48MB/s"
+)
+
+_HELPER_TOKEN_RE = re.compile(r"^\d{6,12}:[A-Za-z0-9_-]{30,}$")
+_HELPER_SHOW_MAX = 40            # lines shown in the list / verify screens (Telegram's 4096 character limit)
+
+
+def _mask_token(token: str) -> str:
+    """123456789:AAFxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx -> 123456789:AAFx…xxxx"""
+    bot_id, _, secret = token.partition(":")
+    return f"{bot_id}:{secret[:4]}…{secret[-4:]}" if secret else token
+
+
+def _all_helper_tokens() -> list[str]:
+    """Environment tokens first, then the ones added from the panel (same order as config.HELPER_TOKENS)."""
+    return list(config.HELPER_TOKENS)
+
+
+def _split_tokens(raw: str) -> list[str]:
+    return [t for t in re.split(r"[\s,]+", raw.strip()) if t]
+
+
+def _dump_chat_value() -> str:
+    return _fmt(config.LEECH_DUMP_CHAT or None)
+
+
+def _helper_text() -> str:
+    tokens = _all_helper_tokens()
+    return (
+        _HELPER_GUIDE
+        + "\n\n□ Current Value:\n"
+        f"    HELPER_TOKENS: {len(tokens)} token(s)\n"
+        f"    LEECH_DUMP_CHAT: {_dump_chat_value()}"
+    )
+
+
+def _helper_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [_btn("ᴀᴅᴅ ᴛᴏᴋᴇɴꜱ",       "bset:hadd")],
+        [_btn("ʀᴇᴍᴏᴠᴇ ᴛᴏᴋᴇɴ",     "bset:hrem")],
+        [_btn("ᴠɪᴇᴡ ᴛᴏᴋᴇɴꜱ",      "bset:hlist")],
+        [_btn("ᴠᴇʀɪꜰʏ ᴛᴏᴋᴇɴꜱ",    "bset:hverify")],
+        [_btn("ʟᴇᴇᴄʜ ᴅᴜᴍᴘ ᴄʜᴀᴛ",   "bset:hdump")],
+        [_btn("ʀᴇꜱᴇᴛ ᴛᴏᴋᴇɴꜱ",     "bset:hreset")],
+        [_btn("ʙᴀᴄᴋ",             "bset:setvar")],
+    ])
+
+
+def _helper_back_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[_btn("ʙᴀᴄᴋ", "bset:hview")]])
+
+
+def _helper_numbered(tokens: list[str]) -> str:
+    env = set(store.get_env_helper_tokens())
+    lines = [
+        f"{i}. `{_mask_token(t)}`" + ("  (env)" if t in env else "")
+        for i, t in enumerate(tokens[:_HELPER_SHOW_MAX], 1)
+    ]
+    if len(tokens) > _HELPER_SHOW_MAX:
+        lines.append(f"…and {len(tokens) - _HELPER_SHOW_MAX} more")
+    return "\n".join(lines) if lines else "none"
+
+
+def _helper_list_text() -> str:
+    tokens = _all_helper_tokens()
+    return (
+        "Variable: HELPER_TOKENS\n\n"
+        f"Current Value ({len(tokens)}):\n{_helper_numbered(tokens)}\n\n"
+        "Tokens marked (env) come from the HELPER_TOKENS environment variable."
+    )
+
+
+_HELPER_ADD_HINT = (
+    "Variable: HELPER_TOKENS\n\n"
+    "Send one or more bot tokens, separated by a space or a new line.\n\n"
+    "Example: `123456789:AAFxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx 987654321:AAHxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx`\n\n"
+    "Your message is deleted as soon as it is read. Make sure every bot is an admin of LEECH_DUMP_CHAT."
+)
+
+
+def _helper_remove_hint() -> str:
+    return (
+        "Variable: HELPER_TOKENS\n\n"
+        f"Current Value:\n{_helper_numbered(_all_helper_tokens())}\n\n"
+        "Send the number(s) of the token(s) to remove, separated by a space (example: `2 4`), "
+        "or send the full token."
+    )
+
+
+_HELPER_DUMP_HINT = (
+    "Variable: LEECH_DUMP_CHAT\n\n"
+    "Description: Chat where the helper bots work. Every helper bot must be an admin there.\n\n"
+    "Send the numeric chat ID (e.g. -1001234567890) or @username. Send `none` to clear."
+)
+
+
+async def _input_helper(client: Client, message: Message, key: str, value: str) -> None:
+    """Admin typed tokens (helper_add), numbers / a token to remove (helper_remove) or the dump chat (helper_dump).
+
+    The typed message is deleted (it holds secrets) and the Set prompt is edited into the result."""
+    user_id = message.from_user.id
+    chat_id = message.chat.id
+    prompt  = _prompt.pop(user_id, None)
+    _pending.pop(user_id, None)
+
+    with suppress(Exception):
+        await message.delete()                          # the tokens the admin typed must not stay in the chat
+
+    if key == "helper_add":
+        found = _split_tokens(value)
+        valid = [t for t in found if _HELPER_TOKEN_RE.match(t) and t != config.BOT_TOKEN]
+        main_token = sum(1 for t in found if t == config.BOT_TOKEN)
+        invalid = len(found) - len(valid) - main_token
+        added, dup = store.add_helper_tokens(list(dict.fromkeys(valid)))
+        notes = [f"✅ Added {added} token(s)."]
+        if dup:
+            notes.append(f"{dup} already saved.")
+        if invalid:
+            notes.append(f"⚠️ {invalid} invalid (a token looks like 123456789:AAF...).")
+        if main_token:
+            notes.append("⚠️ The main bot's own token can't be a helper token.")
+        result = " ".join(notes)
+
+    elif key == "helper_remove":
+        tokens = _all_helper_tokens()
+        env = set(store.get_env_helper_tokens())
+        picked: set[str] = set()
+        for part in _split_tokens(value):
+            if part.isdigit() and 1 <= int(part) <= len(tokens):
+                picked.add(tokens[int(part) - 1])
+            elif part in tokens:
+                picked.add(part)
+        from_env = picked & env
+        removed = store.remove_helper_tokens(picked - env)
+        notes = [f"✅ Removed {removed} token(s)." if removed else "⚠️ No saved token matched."]
+        if from_env:
+            notes.append(f"{len(from_env)} come from the HELPER_TOKENS environment variable - remove them there.")
+        result = " ".join(notes)
+
+    else:  # helper_dump
+        if value.lower() in ("none", "off", "disable", "disabled", "0", ""):
+            store.set("leech_dump_chat", None)
+            result = "✅ LEECH_DUMP_CHAT cleared."
+        else:
+            store.set("leech_dump_chat", int_or_str(value))
+            result = "✅ LEECH_DUMP_CHAT updated."
+
+    await _show_in_prompt(client, chat_id, prompt, result + "\n\n" + _helper_text(), _helper_keyboard())
+
+
+async def _check_helper_token(http: aiohttp.ClientSession, token: str, chat) -> tuple[bool, str]:
+    """Is the token a working bot, and is that bot an admin of the dump chat?"""
+    base = f"https://api.telegram.org/bot{token}"
+    timeout = aiohttp.ClientTimeout(total=20)
+    try:
+        async with http.post(f"{base}/getMe", timeout=timeout) as resp:
+            me = await resp.json()
+        if not me.get("ok"):
+            return False, "invalid token"
+        bot = me["result"]
+        async with http.post(f"{base}/getChatMember", timeout=timeout,
+                             json={"chat_id": chat, "user_id": bot["id"]}) as resp:
+            member = await resp.json()
+    except Exception as e:
+        return False, type(e).__name__
+    if not member.get("ok"):
+        return False, (member.get("description") or "chat error").replace("Bad Request: ", "")[:70]
+    status = member["result"].get("status")
+    if status in ("administrator", "creator"):
+        return True, f"@{bot.get('username', bot['id'])}"
+    return False, f"not admin ({status})"
+
+
+async def _helper_verify_text() -> str:
+    tokens = _all_helper_tokens()
+    chat = config.LEECH_DUMP_CHAT
+    sem = asyncio.Semaphore(10)
+
+    async with aiohttp.ClientSession() as http:
+        async def one(token: str) -> tuple[bool, str]:
+            async with sem:
+                return await _check_helper_token(http, token, chat)
+        results = await asyncio.gather(*(one(t) for t in tokens))
+
+    rows = [(ok, i, _mask_token(t), info) for i, (t, (ok, info)) in enumerate(zip(tokens, results), 1)]
+    ready = sum(1 for ok, *_ in rows if ok)
+    rows.sort(key=lambda r: (r[0], r[1]))               # problems first
+    lines = [f"{i}. {'✅' if ok else '❌'} {masked} - {info}"
+             for ok, i, masked, info in rows[:_HELPER_SHOW_MAX]]
+    if len(rows) > _HELPER_SHOW_MAX:
+        lines.append(f"…and {len(rows) - _HELPER_SHOW_MAX} more")
+    return (
+        "Variable: HELPER_TOKENS\n\n"
+        f"LEECH_DUMP_CHAT: {_dump_chat_value()}\n"
+        f"Ready: {ready}/{len(tokens)}\n\n"
+        + "\n".join(lines)
     )
 
 
@@ -1112,6 +1331,48 @@ async def botsettings_callback(client: Client, query: CallbackQuery) -> None:
         await query.answer()
         return
 
+    # ── Helper Token → Add / Remove / View / Verify / Leech Dump Chat / Reset / Back ───
+    if action == "hview":
+        await _edit_panel(query, _helper_text(), _helper_keyboard())
+        await query.answer()
+        return
+
+    if action == "hlist":
+        await _edit_panel(query, _helper_list_text(), _helper_back_keyboard())
+        await query.answer()
+        return
+
+    if action in ("hadd", "hrem", "hdump"):
+        if action == "hrem" and not store.get_saved_helper_tokens():
+            await query.answer("No saved tokens to remove.", show_alert=True)
+            return
+        _pending[user_id] = {"hadd": "helper_add", "hrem": "helper_remove", "hdump": "helper_dump"}[action]
+        _prompt[user_id] = (query.message.chat.id, query.message.id, None)
+        text = {"hadd": _HELPER_ADD_HINT, "hrem": _helper_remove_hint(), "hdump": _HELPER_DUMP_HINT}[action]
+        await _edit_panel(query, text, _helper_back_keyboard())
+        await query.answer()
+        return
+
+    if action == "hverify":
+        if not _all_helper_tokens():
+            await query.answer("Add at least one helper token first.", show_alert=True)
+            return
+        if not config.LEECH_DUMP_CHAT:
+            await query.answer("Set LEECH_DUMP_CHAT first (it is mandatory).", show_alert=True)
+            return
+        await query.answer("⏳ Verifying tokens...")
+        result = await _helper_verify_text()
+        with suppress(MessageNotModified):           # plain text: Telegram's error texts are shown as they are
+            await query.message.edit_text(result, reply_markup=_helper_back_keyboard(),
+                                          parse_mode=ParseMode.DISABLED)
+        return
+
+    if action == "hreset":
+        store.clear_helper_tokens()                  # tokens from the HELPER_TOKENS environment variable stay
+        await _edit_panel(query, "Helper tokens have been reset.\n\n" + _helper_text(), _helper_keyboard())
+        await query.answer("Helper tokens reset.")
+        return
+
     # ── Cookies → YouTube / Instagram / Facebook / Pinterest Cookies / Back ─────
     if action == "cookies":
         await _edit_panel(query, _cookies_text(), _cookies_keyboard())
@@ -1343,6 +1604,8 @@ async def pending_input(client: Client, message: Message) -> None:
 
     if key in ("premium_set", "premium_remove"):
         await _input_premium(message, key, value)
+    elif key in ("helper_add", "helper_remove", "helper_dump"):
+        await _input_helper(client, message, key, value)
     elif key == "sudo":
         _pending.pop(user_id, None)
         await _input_sudo(message, value)
