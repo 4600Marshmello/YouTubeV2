@@ -165,6 +165,11 @@ UPLOAD_RETRIES = max(1, min(10, _get_int("UPLOAD_RETRIES", 3)))
 # YTDLP_PROXIES is read too (same format). Export the cookies from a browser using the same proxy.
 YTDLP_PROXY = (os.environ.get("YTDLP_PROXIES") or os.environ.get("YTDLP_PROXY") or "").strip()
 
+# After YouTube answers "this IP is blocked", new links are answered with an explanation for this
+# many seconds without contacting YouTube (more requests keep the block going). Admins
+# (ADMIN_IDS) can still test links during the pause. 0 = no pause.
+YT_BLOCK_COOLDOWN = max(0, _get_int("YT_BLOCK_COOLDOWN", 600))
+
 # Optional: force yt-dlp's YouTube player clients (comma separated, e.g. "default,web_embedded").
 # Leave empty (recommended): the bot then tries yt-dlp's own defaults first and falls back to
 # a couple of other client sets when YouTube only hands back a single 360p stream.
