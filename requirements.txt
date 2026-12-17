@@ -1,9 +1,19 @@
 pyrofork==2.3.69
 tgcrypto==1.2.5
-yt-dlp>=2026.10.26
+
+# YouTube downloader with compatible JavaScript solver scripts
+yt-dlp[default]>=2026.10.26
+
+# Database
 motor==3.7.1
-python-dotenv==1.2.2
 pymongo==4.17.0
+
+# Environment configuration
+python-dotenv==1.2.2
+
+# HTTP networking
 aiohttp==3.14.1
 requests==2.34.2
+
+# System monitoring
 psutil>=5.9.0
