@@ -34,6 +34,23 @@ NODE_PATH = None
 ACTIVE_PROXY = ""
 PROXY_INDEX = 0
 
+# How many "YouTube blocks this IP" answers (HTTP 429 / 403, bot check) this worker has seen.
+BLOCK_HITS = 0
+
+# Client sets that may fail with a block answer through one connection before the remaining
+# sets are skipped: when the IP is blocked every client fails, and every extra request keeps
+# YouTube's rate limit going for longer.
+BLOCKED_ATTEMPT_LIMIT = 3
+
+_BLOCK_MARKERS = (
+    "http error 429",
+    "too many requests",
+    "http error 403",
+    "403: forbidden",
+    "sign in to confirm",
+    "not a bot",
+)
+
 STAGE = "Initialization"
 LAST_PROGRESS = 0.0
 
@@ -186,6 +203,15 @@ def set_stage(stage):
     )
 
 
+def count_block(text):
+    global BLOCK_HITS
+
+    lower = (text or "").lower()
+
+    if any(marker in lower for marker in _BLOCK_MARKERS):
+        BLOCK_HITS += 1
+
+
 class WorkerLogger:
     def debug(self, message):
         text = str(message or "").strip()
@@ -217,6 +243,8 @@ class WorkerLogger:
         text = sanitize(message)
 
         if text:
+            count_block(text)
+
             remember(
                 DIAGNOSTIC_WARNINGS,
                 text,
@@ -230,6 +258,8 @@ class WorkerLogger:
         text = sanitize(message)
 
         if text:
+            count_block(text)
+
             remember(
                 DIAGNOSTIC_ERRORS,
                 text,
@@ -973,13 +1003,13 @@ def blocked_message(failures):
 
     if proxies:
         return (
-            "YouTube is blocking every configured proxy (HTTP 429 / 403 on every player "
+            "[ip-blocked] YouTube is blocking every configured proxy (HTTP 429 / 403 on every player "
             "client). Use residential or mobile proxies in YTDLP_PROXY, and export fresh "
             "cookies from a browser that uses the same proxy."
         )
 
     return (
-        "YouTube is blocking this server's IP address (HTTP 429 / 403 on every player "
+        "[ip-blocked] YouTube is blocking this server's IP address (HTTP 429 / 403 on every player "
         "client). Datacenter IPs (Render, Koyeb, Heroku ...) are often blocked. Set "
         "YTDLP_PROXY to a residential or mobile proxy (http://user:pass@host:port; several "
         "separated by commas are tried in turn) and export fresh cookies from a browser "
@@ -1040,6 +1070,32 @@ def client_candidates():
             unique.append(entry)
 
     return unique
+
+
+class BlockTracker:
+    """Counts client sets that failed with a block answer through the current connection."""
+
+    def __init__(self):
+        self.blocked = 0
+        self.hits = BLOCK_HITS
+
+    def start(self):
+        self.hits = BLOCK_HITS
+
+    def failed(self):
+        """Record a failed client set; True = give up on this connection."""
+        if BLOCK_HITS > self.hits:
+            self.blocked += 1
+
+        if self.blocked >= BLOCKED_ATTEMPT_LIMIT:
+            warning(
+                f"YouTube blocked {self.blocked} client sets in a row through this "
+                "connection (HTTP 429 / 403) - skipping the remaining ones."
+            )
+
+            return True
+
+        return False
 
 
 def candidate_label(clients, cookies):
@@ -2567,8 +2623,12 @@ def _download_any_client(url, parallel):
     for index in order:
         use_proxy(proxies, index)
 
+        tracker = BlockTracker()
+
         for clients, cookies in client_candidates():
             label = candidate_label(clients, cookies)
+
+            tracker.start()
 
             try:
                 result = _download_with_clients(url, clients, parallel, cookies)
@@ -2585,11 +2645,17 @@ def _download_any_client(url, parallel):
                 failures.append(f"{label}: {classify_error(exc)}")
                 warning(f"Client set {label} got no usable formats, trying the next one.")
 
+                if tracker.failed():
+                    break
+
             except WorkerError as exc:
                 if not _retryable_failure(str(exc)) and not _cookie_less_retry(cookies):
                     raise
                 failures.append(f"{label}: {exc}")
                 warning(f"Client set {label} got no usable formats, trying the next one.")
+
+                if tracker.failed():
+                    break
 
         if index != order[-1]:
             warning("Every client failed through this connection, trying the next proxy.")
@@ -2781,8 +2847,12 @@ def probe_media(url):
     for index in order:
         use_proxy(proxies, index)
 
+        tracker = BlockTracker()
+
         for clients, cookies in client_candidates():
             label = candidate_label(clients, cookies)
+
+            tracker.start()
 
             options = get_options(clients, parallel=False, use_cookies=cookies, quick=True)
 
@@ -2811,9 +2881,16 @@ def probe_media(url):
 
                 failures.append(f"{label}: {classify_error(exc)}")
                 warning(f"Client set {label} returned no formats, trying the next one.")
+
+                if tracker.failed():
+                    break
+
                 continue
 
             if not info:
+                if tracker.failed():
+                    break
+
                 continue
 
             summary = summarize_video(info, clients, url)
@@ -2827,6 +2904,10 @@ def probe_media(url):
             if not summary["heights"] and not summary["audio_size"] and not usable_formats(info.get("formats")):
                 failures.append(f"{label}: no usable formats")
                 warning(f"Client set {label} returned no formats, trying the next one.")
+
+                if tracker.failed():
+                    break
+
                 continue
 
             if best is None or summary["max_height"] > best["max_height"]:
