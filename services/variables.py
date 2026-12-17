@@ -86,6 +86,16 @@ DOWNLOAD_DIR = os.environ.get("DOWNLOAD_DIR", "downloads")
 # yt-dlp cache shared by all downloads (solved YouTube JavaScript challenges). Keeping it saves
 # ~25 s per link. Empty = SESSION_DIR/yt_cache.
 YTDLP_CACHE_DIR = os.environ.get("YTDLP_CACHE_DIR", "").strip()
+
+# The quality menu's extraction is reused by the download for this many seconds, so tapping a
+# quality starts the download at once (no second webpage / player / JS challenge).
+# Expired or rejected data falls back to a normal extraction. 0 = always extract again.
+YTDLP_INFO_REUSE_SECONDS = max(0, _get_int("YTDLP_INFO_REUSE_SECONDS", 1800))
+
+# Keep YouTube's preprocessed player in the yt-dlp cache (yt-dlp ships with it switched off),
+# so the ~25 s JS challenge preprocessing runs once per YouTube player version, not per link.
+# On a solver failure the cached players are dropped and yt-dlp's default is used.
+YTDLP_PLAYER_CACHE = _get_bool("YTDLP_PLAYER_CACHE", True)
 COOKIES_FILE = os.environ.get("COOKIES_FILE", "cookies.txt")
 
 # One cookies file per platform (set from /botsettings -> Set Variables -> Cookies).
