@@ -54,7 +54,12 @@ ADMIN_IDS = _get_int_list("ADMIN_IDS")
 # Single videos are NOT limited by it any more - a file above SPLIT_SIZE_MB is split into parts.
 MAX_FILE_SIZE_MB = _get_int("MAX_FILE_SIZE_MB", 2000)
 MAX_CONCURRENT_DOWNLOADS = _get_int("MAX_CONCURRENT_DOWNLOADS", 3)
-MAX_PLAYLIST_ITEMS = _get_int("MAX_PLAYLIST_ITEMS", 15)
+# How many videos of a playlist / channel are downloaded. 0 = the whole playlist [default].
+MAX_PLAYLIST_ITEMS = max(0, _get_int("MAX_PLAYLIST_ITEMS", 0))
+
+# Playlists: download the next video while the current one is uploading (needs room on disk for
+# two videos; when the disk is too small the next video is simply downloaded after the upload).
+PLAYLIST_PREFETCH = _get_bool("PLAYLIST_PREFETCH", True)
 
 # ── Big files: split instead of reject ─────────────────────────────────
 # A file bigger than this (in MiB) is cut into parts of at most this size and the parts are sent
@@ -142,12 +147,12 @@ TG_WORKERS = max(4, _get_int("TG_WORKERS", 32))
 TG_MAX_CONCURRENT_TRANSMISSIONS = max(1, _get_int("TG_MAX_CONCURRENT_TRANSMISSIONS", 0) or MAX_CONCURRENT_DOWNLOADS)
 
 # Connections used to upload ONE big file (> 10 MB), each with 4 parts in flight.
-#   0   = stock pyrofork uploader (one connection, no retry of single parts) - only as a fallback
-#   1-8 = the pooled uploader: parts are sent over this many connections, a failed part is retried
+#   0    = stock pyrofork uploader (one connection, no retry of single parts) - only as a fallback
+#   1-16 = the pooled uploader (default 8): parts are sent over this many connections, a failed part is retried
 #         (Timeout / Connection / OS errors, FloodWait) and the upload never ends half-sent.
 # Telegram's part size is already at its maximum (512 KB), so more parts in flight - i.e. more
 # connections - is the only way to fill a long-latency link.
-TG_UPLOAD_SESSIONS = max(0, min(8, _get_int("TG_UPLOAD_SESSIONS", 4)))
+TG_UPLOAD_SESSIONS = max(0, min(16, _get_int("TG_UPLOAD_SESSIONS", 8)))
 
 # How many extra times one failed upload (one part of a split file, or the whole file when it is
 # not split) is tried again. Only that part is retried, never the whole job.
