@@ -41,6 +41,24 @@ DIAGNOSTIC_WARNINGS = []
 
 MAX_DIAGNOSTICS = 20
 
+PARTIAL_SUFFIXES = (
+    ".part",
+    ".ytdl",
+    ".tmp",
+)
+
+STANDARD_HEIGHTS = (
+    144,
+    240,
+    360,
+    480,
+    720,
+    1080,
+    1440,
+    2160,
+    4320,
+)
+
 
 class WorkerError(Exception):
     pass
@@ -379,6 +397,49 @@ def classify_error(error):
             "Upload fresh Netscape cookies through /botsettings."
         )
 
+    if (
+        "members-only" in text
+        or "join this channel" in text
+        or "members only" in text
+    ):
+        return (
+            "This video is for channel members only. Upload cookies "
+            "of an account that is a member through /botsettings."
+        )
+
+    if (
+        "confirm your age" in text
+        or "age-restricted" in text
+        or "inappropriate for some users" in text
+    ):
+        return (
+            "This video is age-restricted. Upload cookies of an "
+            "adult YouTube account through /botsettings."
+        )
+
+    if (
+        "live event will begin" in text
+        or "premieres in" in text
+        or "this live event" in text
+    ):
+        return (
+            "This is a live stream or an upcoming premiere. "
+            "It can be downloaded after it has ended."
+        )
+
+    if (
+        "video unavailable" in text
+        or "has been removed" in text
+        or "no longer available" in text
+        or "copyright" in text
+        or "not available in your country" in text
+        or "geo restricted" in text
+    ):
+        return (
+            "This video is unavailable (removed, blocked by copyright "
+            "or not available in the server's country)."
+        )
+
     if "private video" in text:
         return (
             "This video is private or unavailable to the "
@@ -397,7 +458,7 @@ def classify_error(error):
     ):
         return (
             "The network connection to YouTube failed. "
-            "Check the proxy and Render network access."
+            "Check the proxy and the server network access."
         )
 
     if "ffmpeg" in text:
@@ -405,8 +466,9 @@ def classify_error(error):
 
     return (
         f"{STAGE} failed ({type(error).__name__}). "
-        "Check the Render diagnostic log."
+        "Check the server diagnostic log."
     )
+
 
 
 def dependency_version(package):
@@ -429,53 +491,65 @@ def verify_dependencies():
         + dependency_version("yt-dlp")
     )
 
-    diagnostic(
-        "yt-dlp-ejs version: "
-        + dependency_version("yt-dlp-ejs")
-    )
+    try:
+        diagnostic(
+            "yt-dlp-ejs version: "
+            + version("yt-dlp-ejs")
+        )
+
+    except PackageNotFoundError:
+        warning(
+            "yt-dlp-ejs is not installed. YouTube JavaScript "
+            "challenges may fail. Rebuild the Docker image."
+        )
 
     NODE_PATH = shutil.which("node")
 
     if not NODE_PATH:
-        raise WorkerError(
-            "Node.js is missing from the server."
+        warning(
+            "Node.js is missing. YouTube JavaScript challenges "
+            "may fail and only a few formats may be returned."
         )
 
-    try:
-        result = subprocess.run(
-            [
-                NODE_PATH,
-                "--version",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=True,
-        )
+    else:
+        try:
+            result = subprocess.run(
+                [
+                    NODE_PATH,
+                    "--version",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=True,
+            )
 
-    except (
-        OSError,
-        subprocess.SubprocessError,
-    ):
-        raise WorkerError(
-            "Node.js could not be executed."
-        ) from None
+            node_version = result.stdout.strip()
 
-    node_version = result.stdout.strip()
+            match = re.search(
+                r"v?(\d+)\.",
+                node_version,
+            )
 
-    match = re.search(
-        r"v?(\d+)\.",
-        node_version,
-    )
+            if not match or int(match.group(1)) < 22:
+                warning(
+                    "Node.js 22 or newer is recommended "
+                    f"(found {node_version})."
+                )
 
-    if not match or int(match.group(1)) < 22:
-        raise WorkerError(
-            "Node.js 22 or newer is required."
-        )
+            diagnostic(
+                f"Node.js version: {node_version}"
+            )
 
-    diagnostic(
-        f"Node.js version: {node_version}"
-    )
+        except (
+            OSError,
+            subprocess.SubprocessError,
+        ):
+            warning(
+                "Node.js could not be executed."
+            )
+
+            NODE_PATH = None
 
     for executable in (
         "ffmpeg",
@@ -492,39 +566,47 @@ def verify_dependencies():
 
 
 def prepare_cookies():
+    """Isolated copy of the YouTube cookies, or None when there are no usable cookies.
+
+    Cookies are optional: public videos, Shorts and playlists work without them. A missing,
+    empty or broken file is reported in the log and the download goes on without cookies."""
     set_stage("Cookie validation")
 
+    raw_source = JOB.get("cookie_source") or ""
+
+    if not raw_source:
+        diagnostic("No YouTube cookie file configured.")
+        return None
+
     source = Path(
-        JOB["cookie_source"]
+        raw_source
     ).expanduser().resolve()
 
     destination = ROOT / "youtube.cookies.txt"
 
     if not source.is_file():
-        raise WorkerError(
-            "YouTube cookies are missing. "
-            "Upload cookies.txt through /botsettings."
+        diagnostic(
+            "No YouTube cookies uploaded - continuing without cookies. "
+            "Age-restricted and members-only videos need cookies (/botsettings)."
         )
+        return None
 
     try:
         content = source.read_text(
             encoding="utf-8-sig"
         )
 
-        if not content.strip():
-            raise WorkerError(
-                "The YouTube cookie file is empty."
-            )
-
     except UnicodeDecodeError:
-        raise WorkerError(
-            "The YouTube cookie file must be UTF-8 text."
-        ) from None
+        warning("The YouTube cookie file is not UTF-8 text - ignored.")
+        return None
 
     except OSError:
-        raise WorkerError(
-            "The YouTube cookie file cannot be read."
-        ) from None
+        warning("The YouTube cookie file cannot be read - ignored.")
+        return None
+
+    if not content.strip():
+        warning("The YouTube cookie file is empty - ignored.")
+        return None
 
     content = (
         content.replace("\r\n", "\n")
@@ -538,9 +620,7 @@ def prepare_cookies():
             "# HTTP Cookie File",
         )
     ):
-        raise WorkerError(
-            "Invalid cookie format. Use Netscape cookies.txt."
-        )
+        content = "# Netscape HTTP Cookie File\n" + content
 
     if not content.endswith("\n"):
         content += "\n"
@@ -565,9 +645,8 @@ def prepare_cookies():
         destination.chmod(0o600)
 
     except OSError:
-        raise WorkerError(
-            "Unable to create the isolated cookie copy."
-        ) from None
+        warning("Unable to create the isolated cookie copy - continuing without cookies.")
+        return None
 
     try:
         jar = YoutubeDLCookieJar(
@@ -577,9 +656,12 @@ def prepare_cookies():
         jar.load()
 
     except Exception:
-        raise WorkerError(
-            "yt-dlp could not parse the cookie file."
-        ) from None
+        warning("yt-dlp could not parse the cookie file - continuing without cookies.")
+
+        with contextlib.suppress(OSError):
+            destination.unlink(missing_ok=True)
+
+        return None
 
     youtube_cookies = []
 
@@ -594,11 +676,6 @@ def prepare_cookies():
         ):
             youtube_cookies.append(cookie)
 
-    if not youtube_cookies:
-        raise WorkerError(
-            "No YouTube-domain cookies were found."
-        )
-
     valid = [
         cookie
         for cookie in youtube_cookies
@@ -607,9 +684,14 @@ def prepare_cookies():
     ]
 
     if not valid:
-        raise WorkerError(
-            "All YouTube cookies have expired."
+        warning(
+            "The cookie file has no valid YouTube cookies - continuing without cookies."
         )
+
+        with contextlib.suppress(OSError):
+            destination.unlink(missing_ok=True)
+
+        return None
 
     diagnostic(
         "YouTube cookie file validated. "
@@ -629,12 +711,112 @@ def environment_value(name):
     return value
 
 
+def _read_text(path):
+    try:
+        return Path(path).read_text().strip()
+
+    except OSError:
+        return ""
+
+
+def cpu_limit():
+    """CPUs this container may really use (cgroup quota), else the host CPU count."""
+    text = _read_text("/sys/fs/cgroup/cpu.max")
+
+    if text:
+        parts = text.split()
+
+        if len(parts) == 2 and parts[0] != "max":
+            with contextlib.suppress(ValueError, ZeroDivisionError):
+                return max(0.1, int(parts[0]) / int(parts[1]))
+
+    quota = _read_text("/sys/fs/cgroup/cpu/cpu.cfs_quota_us")
+    period = _read_text("/sys/fs/cgroup/cpu/cpu.cfs_period_us")
+
+    with contextlib.suppress(ValueError, ZeroDivisionError):
+        if quota and period and int(quota) > 0:
+            return max(0.1, int(quota) / int(period))
+
+    try:
+        return float(len(os.sched_getaffinity(0)))
+
+    except (AttributeError, OSError):
+        return float(os.cpu_count() or 1)
+
+
+def memory_limit():
+    """Bytes of RAM this container may use (cgroup limit), else the host total, 0 = unknown."""
+    for path in (
+        "/sys/fs/cgroup/memory.max",
+        "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+    ):
+        text = _read_text(path)
+
+        if text and text != "max":
+            with contextlib.suppress(ValueError):
+                value = int(text)
+
+                if 0 < value < (1 << 60):
+                    return value
+
+    try:
+        import psutil
+
+        return int(psutil.virtual_memory().total)
+
+    except Exception:
+        return 0
+
+
+def fragment_connections():
+    """Parallel connections for one stream (YTDLP_CONCURRENT_FRAGMENTS, 0 = automatic)."""
+    configured = int(
+        getattr(
+            config,
+            "YTDLP_CONCURRENT_FRAGMENTS",
+            0,
+        ) or 0
+    )
+
+    if configured > 0:
+        return max(1, min(16, configured))
+
+    cpus = cpu_limit()
+    memory = memory_limit()
+
+    connections = max(
+        4,
+        min(16, int(round(cpus * 4))),
+    )
+
+    if memory and memory < 600 * MIB:
+        connections = min(connections, 4)
+
+    elif memory and memory < 1200 * MIB:
+        connections = min(connections, 8)
+
+    return connections
+
+
+def chunk_size():
+    size = int(
+        getattr(
+            config,
+            "YTDLP_CHUNK_SIZE_MB",
+            0,
+        ) or 0
+    )
+
+    return (size or 10) * MIB
+
+
 def _configured_clients():
     """Player clients set in the environment (YTDLP_PLAYER_CLIENT, or YT_PLAYER_CLIENTS
     from services/variables.py - both names are read, comma separated)."""
     raw = (
         environment_value("YTDLP_PLAYER_CLIENT")
         or environment_value("YT_PLAYER_CLIENTS")
+        or str(getattr(config, "YT_PLAYER_CLIENTS", "") or "")
     )
     return [item.strip() for item in raw.split(",") if item.strip()]
 
@@ -648,23 +830,89 @@ _RETRYABLE_MARKERS = (
     "no usable media formats",
     "no compatible video stream",
     "no compatible audio stream",
+    "no selected media streams",
     "sign in to confirm",
     "not a bot",
     "login required",
+    "http error 403",
+    "403 forbidden",
+    "po token",
+    "only images are available",
+)
+
+# Errors that no other client, connection mode or retry can fix.
+_FATAL_MARKERS = (
+    "private video",
+    "video unavailable",
+    "has been removed",
+    "no longer available",
+    "copyright",
+    "members-only",
+    "members only",
+    "join this channel",
+    "live event will begin",
+    "premieres in",
+    "not available in your country",
+    "geo restricted",
+    "confirm your age",
+    "no space left",
+    "errno 28",
+    "insufficient disk space",
+)
+
+_NETWORK_MARKERS = (
+    "timed out",
+    "timeout",
+    "connection reset",
+    "connection aborted",
+    "connection refused",
+    "remote end closed",
+    "broken pipe",
+    "temporary failure",
+    "name resolution",
+    "incompleteread",
+    "incomplete read",
+    "http error 500",
+    "http error 502",
+    "http error 503",
+    "http error 504",
+    "unable to download",
+    "giving up after",
+    "did not get any data",
+    "content too short",
+    "fragment",
 )
 
 
-def _retryable_failure(text):
+def _has_marker(text, markers):
     text = (text or "").lower()
-    return any(marker in text for marker in _RETRYABLE_MARKERS)
+    return any(marker in text for marker in markers)
+
+
+def _retryable_failure(text):
+    return _has_marker(text, _RETRYABLE_MARKERS) and not _has_marker(text, _FATAL_MARKERS)
+
+
+def _fatal_failure(text):
+    return _has_marker(text, _FATAL_MARKERS)
+
+
+def _network_failure(text):
+    return _has_marker(text, _NETWORK_MARKERS) and not _has_marker(text, _FATAL_MARKERS)
 
 
 def client_candidates():
     """Player-client sets tried in order until one returns usable formats.
 
     A single fixed client fails with "no usable player formats" whenever YouTube
-    decides that client needs a PO token, so several sets are tried before giving up."""
+    decides that client needs a PO token, so several sets are tried before giving up.
+    The set that worked while the menu was built (JOB["clients"]) is tried first."""
     order = []
+
+    preferred = JOB.get("clients")
+
+    if isinstance(preferred, list):
+        order.append([str(item) for item in preferred if str(item).strip()])
 
     configured = _configured_clients()
 
@@ -679,7 +927,14 @@ def client_candidates():
         order.append([token_client])
 
     # yt-dlp's own defaults first, then clients that usually work without a PO token.
-    order.extend([[], ["tv_embedded"], ["web_safari"], ["mweb"]])
+    order.extend([
+        [],
+        ["tv"],
+        ["web_safari"],
+        ["android_vr"],
+        ["tv_simply"],
+        ["mweb"],
+    ])
 
     unique = []
 
@@ -690,7 +945,7 @@ def client_candidates():
     return unique
 
 
-def build_extractor_args(clients=None):
+def build_extractor_args(clients=None, dashy=False):
     # clients=None (playlist extraction) keeps the old behaviour: use whatever is configured.
     if clients is None:
         clients = _configured_clients()
@@ -699,6 +954,11 @@ def build_extractor_args(clients=None):
 
     if clients:
         youtube["player_client"] = list(clients)
+
+    if dashy:
+        # Plain HTTPS formats become 10 MB ranged DASH fragments, which yt-dlp
+        # then fetches over several connections at once (no YouTube throttling).
+        youtube["formats"] = ["dashy"]
 
     po_token = environment_value("YTDLP_PO_TOKEN")
     po_token_type = environment_value("YTDLP_PO_TOKEN_TYPE") or "mweb.gvs"
@@ -713,8 +973,6 @@ def build_extractor_args(clients=None):
             "YouTube PO token skipped for client set "
             + ",".join(clients) + "."
         )
-    else:
-        diagnostic("No YouTube PO token configured.")
 
     diagnostic(
         "YouTube player clients: "
@@ -724,7 +982,14 @@ def build_extractor_args(clients=None):
     return {"youtube": youtube} if youtube else {}
 
 
-def get_options(clients=None):
+def _backoff(attempt):
+    return min(
+        30.0,
+        float(2 ** max(0, int(attempt or 0))),
+    )
+
+
+def get_options(clients=None, parallel=True):
     cache_directory = ROOT / "yt_cache"
 
     cache_directory.mkdir(
@@ -739,38 +1004,34 @@ def get_options(clients=None):
                 getattr(
                     config,
                     "YTDLP_RETRIES",
-                    3,
+                    10,
                 )
             ),
-            4,
+            50,
         ),
     )
 
     timeout = max(
-        15,
+        5,
         int(
             getattr(
                 config,
                 "YTDLP_SOCKET_TIMEOUT",
-                45,
+                30,
             )
         ),
     )
+
+    connections = fragment_connections() if parallel else 1
+
+    dashy = parallel and connections > 1
 
     options = {
         "quiet": True,
         "no_warnings": False,
         "logger": WorkerLogger(),
 
-        "cookiefile": str(COOKIE_FILE),
-
-        "js_runtimes": {
-            "node": {
-                "path": NODE_PATH,
-            },
-        },
-
-        "extractor_args": build_extractor_args(clients),
+        "extractor_args": build_extractor_args(clients, dashy=dashy),
 
         "cachedir": str(cache_directory),
 
@@ -783,24 +1044,19 @@ def get_options(clients=None):
 
         "retries": retries,
         "fragment_retries": retries,
-        "extractor_retries": 1,
-        "file_access_retries": 2,
+        "extractor_retries": min(3, retries),
+        "file_access_retries": 3,
+        "retry_sleep_functions": {
+            "http": _backoff,
+            "fragment": _backoff,
+            "extractor": _backoff,
+        },
 
         "socket_timeout": timeout,
 
-        "concurrent_fragment_downloads": max(
-            1,
-            min(
-                int(
-                    getattr(
-                        config,
-                        "YTDLP_CONCURRENT_FRAGMENTS",
-                        2,
-                    )
-                ),
-                4,
-            ),
-        ),
+        "concurrent_fragment_downloads": connections,
+
+        "buffersize": 1024 * 1024,
 
         "skip_unavailable_fragments": False,
 
@@ -816,6 +1072,24 @@ def get_options(clients=None):
         ),
     }
 
+    if not dashy:
+        options["http_chunk_size"] = chunk_size()
+
+    diagnostic(
+        f"Download connections per stream: {connections}"
+        + (" (ranged DASH fragments)" if dashy else " (single connection, chunked)")
+    )
+
+    if COOKIE_FILE:
+        options["cookiefile"] = str(COOKIE_FILE)
+
+    if NODE_PATH:
+        options["js_runtimes"] = {
+            "node": {
+                "path": NODE_PATH,
+            },
+        }
+
     proxy = environment_value(
         "YTDLP_PROXY"
     )
@@ -825,12 +1099,6 @@ def get_options(clients=None):
 
         diagnostic(
             "yt-dlp proxy is enabled."
-        )
-
-    else:
-        warning(
-            "YTDLP_PROXY is not configured. "
-            "Render's datacenter IP may receive HTTP 429."
         )
 
     user_agent = environment_value(
@@ -883,6 +1151,26 @@ def format_size(fmt):
     )
 
 
+def estimated_size(fmt, duration=0):
+    size = format_size(fmt)
+
+    if size:
+        return size
+
+    bitrate = (
+        positive_number(fmt.get("tbr"))
+        or positive_number(fmt.get("vbr"))
+        + positive_number(fmt.get("abr"))
+    )
+
+    duration = positive_number(duration)
+
+    if bitrate and duration:
+        return int(bitrate * 1000 / 8 * duration)
+
+    return 0
+
+
 def has_video(fmt):
     return (
         fmt.get("vcodec") not in (None, "none")
@@ -912,6 +1200,50 @@ def resolution(fmt):
     )
 
 
+def quality_height(fmt):
+    """The quality YouTube names the stream by (2160p for 3840x2160, 1080p for a 1080x1920 Short)."""
+    note = str(fmt.get("format_note") or "")
+
+    match = re.search(
+        r"(\d{3,4})[pP]",
+        note,
+    )
+
+    if match:
+        return int(match.group(1))
+
+    return resolution(fmt)
+
+
+def video_family(fmt):
+    codec = (
+        fmt.get("vcodec") or ""
+    ).lower()
+
+    if codec.startswith(("avc", "h264")):
+        return "h264"
+
+    if codec.startswith(("vp9", "vp09")):
+        return "vp9"
+
+    if codec.startswith(("av01", "av1")):
+        return "av1"
+
+    if codec.startswith(("hev", "hvc", "h265")):
+        return "hevc"
+
+    if codec.startswith("vp8"):
+        return "vp8"
+
+    return codec or "unknown"
+
+
+def audio_codec(fmt):
+    return (
+        fmt.get("acodec") or ""
+    ).lower()
+
+
 def audio_bitrate(fmt):
     return positive_number(
         fmt.get("abr")
@@ -920,22 +1252,29 @@ def audio_bitrate(fmt):
     )
 
 
+def is_sdr(fmt):
+    return str(
+        fmt.get("dynamic_range") or "SDR"
+    ).upper() == "SDR"
+
+
 def video_rank(fmt):
     return (
-        resolution(fmt),
+        not has_audio(fmt),
+        is_sdr(fmt),
+        positive_number(fmt.get("fps")),
         positive_number(fmt.get("width"))
         * positive_number(fmt.get("height")),
-        positive_number(fmt.get("fps")),
-        positive_number(fmt.get("quality")),
         positive_number(fmt.get("vbr"))
         or positive_number(fmt.get("tbr")),
-        not has_audio(fmt),
+        positive_number(fmt.get("quality")),
     )
 
 
 def audio_rank(fmt):
     return (
         fmt.get("language_preference") or 0,
+        "drc" not in str(fmt.get("format_id") or "").lower(),
         positive_number(
             fmt.get("audio_channels")
         ),
@@ -945,123 +1284,198 @@ def audio_rank(fmt):
     )
 
 
-def compatible_video(fmt):
-    codec = (
-        fmt.get("vcodec") or ""
-    ).lower()
-
-    container = JOB.get("vf", "auto")
-
-    if container == "webm" and not codec.startswith(
-        (
-            "vp8",
-            "vp9",
-            "vp09",
-            "av01",
-            "av1",
-        )
-    ):
-        return False
-
-    if container == "mp4" and not codec.startswith(
-        (
-            "avc",
-            "h264",
-            "av01",
-            "av1",
-            "vp9",
-            "vp09",
-            "hevc",
-            "hev1",
-            "hvc1",
-        )
-    ):
-        return False
-
-    minimum = int(
-        JOB.get("vq", "0")
-    )
-
-    return resolution(fmt) >= minimum
-
-
-def compatible_audio(fmt):
-    codec = (
-        fmt.get("acodec") or ""
-    ).lower()
-
-    requested = JOB.get(
-        "af",
-        "auto",
-    )
-
-    if requested == "m4a" and not codec.startswith(
-        ("mp4a", "aac")
-    ):
-        return False
-
-    if requested == "opus" and not codec.startswith(
-        "opus"
-    ):
-        return False
-
-    container = JOB.get(
-        "vf",
-        "auto",
-    )
-
-    if JOB.get("mode") == "video":
-        if container == "webm" and not codec.startswith(
-            ("opus", "vorbis")
-        ):
-            return False
-
-        if container == "mp4" and not codec.startswith(
-            (
-                "mp4a",
-                "aac",
-                "opus",
-                "alac",
-            )
-        ):
-            return False
-
-    minimum = int(
-        JOB.get("aq", "0")
-    )
-
-    return audio_bitrate(fmt) >= minimum
-
-
-def choose_formats(formats):
-    usable = [
+def usable_formats(formats):
+    return [
         fmt
-        for fmt in formats
+        for fmt in formats or []
         if fmt.get("url")
         and fmt.get("format_id") is not None
         and not fmt.get("has_drm")
         and fmt.get("protocol") != "mhtml"
+        and (has_video(fmt) or has_audio(fmt))
     ]
+
+
+def pick_video(videos):
+    target = int(
+        str(JOB.get("vq", "0") or "0")
+        if str(JOB.get("vq", "0") or "0").isdigit()
+        else 0
+    )
+
+    heights = sorted({
+        quality_height(fmt)
+        for fmt in videos
+    })
+
+    if target <= 0:
+        chosen = heights[-1]
+
+    else:
+        below = [
+            height
+            for height in heights
+            if height <= target
+        ]
+
+        chosen = below[-1] if below else heights[0]
+
+        if chosen != target:
+            diagnostic(
+                f"{target}p is not offered, using {chosen}p."
+            )
+
+    candidates = [
+        fmt
+        for fmt in videos
+        if quality_height(fmt) == chosen
+    ]
+
+    codec = JOB.get("vc", "auto")
+
+    if codec in ("h264", "vp9", "av1"):
+        preferred = [
+            fmt
+            for fmt in candidates
+            if video_family(fmt) == codec
+        ]
+
+        if preferred:
+            candidates = preferred
+
+        else:
+            diagnostic(
+                f"No {codec} stream at {chosen}p, using the best other codec."
+            )
+
+    container = JOB.get("vf", "auto")
+
+    if container == "webm":
+        preferred = [
+            fmt
+            for fmt in candidates
+            if video_family(fmt) in ("vp9", "av1", "vp8")
+        ]
+
+        if preferred:
+            candidates = preferred
+
+    elif container in ("mp4", "auto"):
+        preferred = [
+            fmt
+            for fmt in candidates
+            if video_family(fmt) in ("h264", "av1", "vp9", "hevc")
+        ]
+
+        if preferred:
+            candidates = preferred
+
+    return max(
+        candidates,
+        key=video_rank,
+    )
+
+
+def pick_audio(audios, video_mode):
+    candidates = list(audios)
+
+    requested = JOB.get("af", "auto")
+
+    def prefer(test):
+        nonlocal candidates
+
+        matching = [
+            fmt
+            for fmt in candidates
+            if test(audio_codec(fmt))
+        ]
+
+        if matching:
+            candidates = matching
+
+    if requested == "m4a":
+        prefer(lambda codec: codec.startswith(("mp4a", "aac")))
+
+    elif requested == "opus":
+        prefer(lambda codec: codec.startswith("opus"))
+
+    if video_mode:
+        container = JOB.get("vf", "auto")
+
+        if container == "webm":
+            prefer(lambda codec: codec.startswith(("opus", "vorbis")))
+
+        elif container in ("mp4", "auto"):
+            prefer(lambda codec: codec.startswith(("mp4a", "aac", "opus", "mp3", "alac", "flac", "ac-3", "ec-3")))
+
+            # Sent as a streamable Telegram video: AAC plays in every Telegram app.
+            if JOB.get("stream_compat") and requested == "auto":
+                prefer(lambda codec: codec.startswith(("mp4a", "aac")))
+
+    # Original language track first (dubbed tracks rank lower).
+    top_language = max(
+        (fmt.get("language_preference") or 0)
+        for fmt in candidates
+    )
+
+    candidates = [
+        fmt
+        for fmt in candidates
+        if (fmt.get("language_preference") or 0) == top_language
+    ]
+
+    target = int(
+        str(JOB.get("aq", "0") or "0")
+        if str(JOB.get("aq", "0") or "0").isdigit()
+        else 0
+    )
+
+    if (
+        not video_mode
+        and target > 0
+        and requested != "mp3"
+    ):
+        enough = [
+            fmt
+            for fmt in candidates
+            if audio_bitrate(fmt) >= target * 0.92
+        ]
+
+        if enough:
+            return min(
+                enough,
+                key=lambda fmt: (
+                    audio_bitrate(fmt),
+                    "drc" in str(fmt.get("format_id") or "").lower(),
+                ),
+            )
+
+    return max(
+        candidates,
+        key=audio_rank,
+    )
+
+
+def choose_formats(formats):
+    usable = usable_formats(formats)
 
     videos = [
         fmt
         for fmt in usable
         if has_video(fmt)
-        and compatible_video(fmt)
     ]
 
     audios = [
         fmt
         for fmt in usable
         if has_audio(fmt)
-        and compatible_audio(fmt)
     ]
 
     diagnostic(
-        f"Formats detected: {len(formats)}. "
+        f"Formats detected: {len(formats or [])}. "
         f"Usable: {len(usable)}. "
-        f"Compatible video: {len(videos)}. "
-        f"Compatible audio: {len(audios)}."
+        f"Video: {len(videos)}. "
+        f"Audio: {len(audios)}."
     )
 
     if not usable:
@@ -1081,34 +1495,25 @@ def choose_formats(formats):
     ]
 
     if JOB.get("mode") == "audio":
-        return None, max(
+        return None, pick_audio(
             audio_only or audios,
-            key=audio_rank,
+            False,
         )
 
     if not videos:
-        highest = max(
-            (
-                resolution(fmt)
-                for fmt in usable
-                if has_video(fmt)
-            ),
-            default=0,
-        )
-
         raise WorkerError(
             "No compatible video stream was returned. "
-            f"Highest detected resolution: {highest}p."
+            "Highest detected resolution: 0p."
         )
 
-    video = max(
-        videos,
-        key=video_rank,
-    )
+    video = pick_video(videos)
 
-    audio = max(
+    if has_audio(video) and not audio_only:
+        return video, video
+
+    audio = pick_audio(
         audio_only or audios,
-        key=audio_rank,
+        True,
     )
 
     return video, audio
@@ -1233,6 +1638,16 @@ def progress_hook(data):
     )
 
 
+def _finished_file(path):
+    return (
+        path.parent == ROOT
+        and path.is_file()
+        and path.stat().st_size > 0
+        and not path.name.endswith(PARTIAL_SUFFIXES)
+        and ".part-Frag" not in path.name
+    )
+
+
 def locate_downloads(info, selected, recorded):
     actual = {}
 
@@ -1255,29 +1670,13 @@ def locate_downloads(info, selected, recorded):
             value
         ).resolve()
 
-        if (
-            key
-            and path.parent == ROOT
-            and path.is_file()
-            and path.stat().st_size > 0
-            and not path.name.endswith(
-                (
-                    ".part",
-                    ".ytdl",
-                    ".tmp",
-                )
-            )
-        ):
+        if key and _finished_file(path):
             actual[key] = path
 
     for key, value in recorded.items():
         path = Path(value).resolve()
 
-        if (
-            path.parent == ROOT
-            and path.is_file()
-            and path.stat().st_size > 0
-        ):
+        if _finished_file(path):
             actual.setdefault(
                 key,
                 path,
@@ -1296,15 +1695,7 @@ def locate_downloads(info, selected, recorded):
             for path in ROOT.glob(
                 f"stream_{key}.*"
             )
-            if path.is_file()
-            and path.stat().st_size > 0
-            and not path.name.endswith(
-                (
-                    ".part",
-                    ".ytdl",
-                    ".tmp",
-                )
-            )
+            if _finished_file(path)
         ]
 
         if len(matches) == 1:
@@ -1319,8 +1710,15 @@ def locate_downloads(info, selected, recorded):
     return actual
 
 
-def run_ffmpeg(arguments):
-    set_stage("FFmpeg stream merging")
+def clean_partials():
+    for path in ROOT.glob("stream_*"):
+        with contextlib.suppress(OSError):
+            if path.is_file():
+                path.unlink()
+
+
+def run_ffmpeg(arguments, stage="FFmpeg stream merging"):
+    set_stage(stage)
 
     try:
         result = subprocess.run(
@@ -1359,11 +1757,38 @@ def run_ffmpeg(arguments):
             )
 
         raise WorkerError(
-            "FFmpeg could not merge the selected streams."
+            "FFmpeg could not process the selected streams."
         )
 
 
-def verify_output(path):
+def probe_file(path):
+    try:
+        result = subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_type,codec_name,width,height:format=duration",
+                "-of",
+                "json",
+                str(path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=True,
+        )
+
+        return json.loads(
+            result.stdout or "{}"
+        )
+
+    except Exception:
+        return None
+
+
+def verify_output(path, expected_duration=0):
     if not path.is_file() or path.stat().st_size <= 0:
         raise WorkerError(
             "The final media file is missing or empty."
@@ -1376,32 +1801,14 @@ def verify_output(path):
     ):
         return
 
-    try:
-        result = subprocess.run(
-            [
-                "ffprobe",
-                "-v",
-                "error",
-                "-show_entries",
-                "stream=codec_type,codec_name,width,height",
-                "-of",
-                "json",
-                str(path),
-            ],
-            capture_output=True,
-            text=True,
-            timeout=90,
-            check=True,
-        )
+    data = probe_file(path)
 
-        streams = json.loads(
-            result.stdout
-        ).get("streams", [])
-
-    except Exception:
+    if data is None:
         raise WorkerError(
             "FFprobe could not validate the output."
-        ) from None
+        )
+
+    streams = data.get("streams", [])
 
     if not any(
         stream.get("codec_type") == "audio"
@@ -1420,8 +1827,387 @@ def verify_output(path):
                 "The output contains no video stream."
             )
 
+    expected = positive_number(expected_duration)
 
-def _download_with_clients(url, clients):
+    actual = positive_number(
+        (data.get("format") or {}).get("duration")
+    )
+
+    if expected >= 10 and actual:
+        tolerance = max(5.0, expected * 0.03)
+
+        if actual + tolerance < expected:
+            raise WorkerError(
+                "The downloaded file is incomplete "
+                f"({int(actual)}s of {int(expected)}s). Please retry."
+            )
+
+
+def make_thumbnail(ydl, info):
+    """YouTube thumbnail as a Telegram-ready JPEG (max 320 px, small), or None."""
+    candidates = []
+
+    for item in info.get("thumbnails") or []:
+        url = item.get("url")
+
+        if not url:
+            continue
+
+        width = positive_number(item.get("width"))
+
+        candidates.append(
+            (
+                ".jpg" in url.lower(),
+                0 < width <= 1280 or not width,
+                float(item.get("preference") or 0),
+                width,
+                url,
+            )
+        )
+
+    candidates.sort(reverse=True)
+
+    urls = [entry[-1] for entry in candidates[:4]]
+
+    if info.get("thumbnail") and info["thumbnail"] not in urls:
+        urls.append(info["thumbnail"])
+
+    source = ROOT / "thumb_source"
+    output = ROOT / "thumb.jpg"
+
+    for url in urls:
+        try:
+            with ydl.urlopen(url) as response:
+                data = response.read(10 * MIB)
+
+            if len(data) < 500:
+                continue
+
+            source.write_bytes(data)
+
+            completed = subprocess.run(
+                [
+                    "ffmpeg",
+                    "-nostdin",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-y",
+                    "-i",
+                    str(source),
+                    "-vf",
+                    "scale=320:320:force_original_aspect_ratio=decrease",
+                    "-frames:v",
+                    "1",
+                    "-q:v",
+                    "4",
+                    str(output),
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=60,
+                check=False,
+            )
+
+            if (
+                completed.returncode == 0
+                and output.is_file()
+                and 0 < output.stat().st_size <= 200 * 1024
+            ):
+                return output.name
+
+        except Exception as exc:
+            diagnostic(
+                f"Thumbnail download failed: {type(exc).__name__}"
+            )
+
+        finally:
+            with contextlib.suppress(OSError):
+                source.unlink(missing_ok=True)
+
+    with contextlib.suppress(OSError):
+        output.unlink(missing_ok=True)
+
+    return None
+
+
+def live_filter(info, *, incomplete=False):
+    if info.get("is_live") or info.get("live_status") in ("is_live", "is_upcoming"):
+        return "live stream"
+
+    return None
+
+
+def _video_container(video, audio):
+    family = video_family(video)
+    codec = audio_codec(audio)
+
+    mp4_ok = (
+        family in ("h264", "av1", "vp9", "hevc")
+        and codec.startswith(("mp4a", "aac", "opus", "mp3", "alac", "flac", "ac-3", "ec-3"))
+    )
+
+    webm_ok = (
+        family in ("vp9", "av1", "vp8")
+        and codec.startswith(("opus", "vorbis"))
+    )
+
+    requested = JOB.get("vf", "auto")
+
+    if requested == "mkv":
+        return "mkv"
+
+    if requested == "webm":
+        if webm_ok:
+            return "webm"
+
+        diagnostic("Streams do not fit WebM, using MKV.")
+        return "mkv"
+
+    if mp4_ok:
+        return "mp4"
+
+    if requested == "mp4":
+        diagnostic("Streams do not fit MP4, using MKV.")
+
+    return "mkv"
+
+
+def _audio_output(audio, audio_path, info):
+    codec = audio_codec(audio)
+
+    requested = JOB.get("af", "auto")
+
+    target = int(
+        str(JOB.get("aq", "0") or "0")
+        if str(JOB.get("aq", "0") or "0").isdigit()
+        else 0
+    )
+
+    title = str(info.get("title") or "")[:300]
+    artist = str(
+        info.get("artist")
+        or info.get("uploader")
+        or info.get("channel")
+        or ""
+    )[:200]
+
+    metadata = [
+        "-metadata",
+        f"title={title}",
+        "-metadata",
+        f"artist={artist}",
+    ]
+
+    base = [
+        "-i",
+        str(audio_path),
+        "-map",
+        "0:a:0",
+        "-vn",
+        "-map_metadata",
+        "-1",
+    ]
+
+    if requested == "mp3":
+        output = ROOT / "media.mp3"
+
+        run_ffmpeg(
+            [
+                *base,
+                "-c:a",
+                "libmp3lame",
+                "-b:a",
+                f"{target or 320}k",
+                *metadata,
+                "-id3v2_version",
+                "3",
+                str(output),
+            ],
+            "MP3 conversion",
+        )
+
+        return output, f"MP3 {target or 320} kbps", True
+
+    if requested == "m4a" and not codec.startswith(("mp4a", "aac")):
+        output = ROOT / "media.m4a"
+
+        run_ffmpeg(
+            [
+                *base,
+                "-c:a",
+                "aac",
+                "-b:a",
+                f"{target or 192}k",
+                *metadata,
+                "-movflags",
+                "+faststart",
+                str(output),
+            ],
+            "M4A conversion",
+        )
+
+        return output, f"AAC {target or 192} kbps", True
+
+    if requested == "opus" and not codec.startswith("opus"):
+        output = ROOT / "media.opus"
+
+        run_ffmpeg(
+            [
+                *base,
+                "-c:a",
+                "libopus",
+                "-b:a",
+                f"{target or 160}k",
+                *metadata,
+                str(output),
+            ],
+            "Opus conversion",
+        )
+
+        return output, f"Opus {target or 160} kbps", True
+
+    if codec.startswith("opus"):
+        extension = "opus"
+    elif codec.startswith(("mp4a", "aac")):
+        extension = "m4a"
+    else:
+        extension = "mka"
+
+    output = ROOT / f"media.{extension}"
+
+    arguments = [
+        *base,
+        "-c:a",
+        "copy",
+        *metadata,
+    ]
+
+    if extension == "m4a":
+        arguments.extend(["-movflags", "+faststart"])
+
+    arguments.append(str(output))
+
+    run_ffmpeg(arguments, "Audio extraction")
+
+    bitrate = int(audio_bitrate(audio))
+
+    label = codec.split(".")[0] or "audio"
+
+    return output, (f"{label} {bitrate} kbps" if bitrate else label), False
+
+
+def _video_output(video, audio, video_path, audio_path):
+    extension = _video_container(video, audio)
+
+    family = video_family(video)
+
+    reencode = (
+        getattr(config, "REENCODE_H264", False)
+        and family != "h264"
+        and resolution(video) <= int(getattr(config, "REENCODE_MAX_HEIGHT", 1080))
+    )
+
+    if reencode:
+        extension = "mp4"
+
+    output = ROOT / f"media.{extension}"
+
+    if video_path == audio_path:
+        arguments = [
+            "-i",
+            str(video_path),
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a:0",
+        ]
+
+    else:
+        arguments = [
+            "-i",
+            str(video_path),
+            "-i",
+            str(audio_path),
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+        ]
+
+    if reencode:
+        arguments.extend(
+            [
+                "-c:v",
+                "libx264",
+                "-preset",
+                str(getattr(config, "FFMPEG_PRESET", "veryfast")),
+                "-crf",
+                "20",
+                "-pix_fmt",
+                "yuv420p",
+            ]
+        )
+
+        threads = int(getattr(config, "FFMPEG_THREADS", 0) or 0)
+
+        if not threads:
+            threads = max(1, int(math.ceil(cpu_limit())))
+
+        arguments.extend(["-threads", str(threads)])
+
+        if audio_codec(audio).startswith(("mp4a", "aac")):
+            arguments.extend(["-c:a", "copy"])
+        else:
+            arguments.extend(["-c:a", "aac", "-b:a", "192k"])
+
+    else:
+        arguments.extend(
+            [
+                "-c:v",
+                "copy",
+                "-c:a",
+                "copy",
+            ]
+        )
+
+    if extension == "mp4":
+        arguments.extend(
+            [
+                "-movflags",
+                "+faststart",
+            ]
+        )
+
+    arguments.append(
+        str(output)
+    )
+
+    run_ffmpeg(
+        arguments,
+        "H.264 re-encoding" if reencode else "FFmpeg stream merging",
+    )
+
+    height = quality_height(video)
+
+    fps = int(positive_number(video.get("fps")))
+
+    quality = (
+        f"{height}p"
+        + (str(fps) if fps > 30 else "")
+        + f" ({video.get('width')}x{video.get('height')}) "
+        + ("H.264 (re-encoded)" if reencode else (family.upper() if family != "unknown" else "Original"))
+        + " + "
+        + (audio_codec(audio).split(".")[0] or "audio")
+    )
+
+    if not is_sdr(video):
+        quality += " HDR"
+
+    return output, quality, reencode
+
+
+def _download_with_clients(url, clients, parallel):
     global LAST_PROGRESS
 
     selected = []
@@ -1461,17 +2247,29 @@ def _download_with_clients(url, clients):
         STREAM_TOTALS.clear()
         STREAM_DONE.clear()
 
+        duration = positive_number(
+            JOB.get("duration")
+        )
+
         for fmt in selected:
             key = str(
                 fmt["format_id"]
             )
 
-            STREAM_TOTALS[key] = format_size(fmt)
+            STREAM_TOTALS[key] = format_size(fmt) or estimated_size(fmt, duration)
             STREAM_DONE[key] = 0
 
         estimated = sum(
             STREAM_TOTALS.values()
         )
+
+        limit_mb = int(JOB.get("max_item_mb") or 0)
+
+        if JOB.get("playlist_item") and limit_mb and estimated > limit_mb * MIB:
+            raise WorkerError(
+                f"Skipped: about {estimated / MIB:.0f}MB, above the "
+                f"{limit_mb}MB playlist item limit."
+            )
 
         check_disk(
             estimated * 2
@@ -1511,11 +2309,12 @@ def _download_with_clients(url, clients):
                 filename
             ).resolve()
 
-    options = get_options(clients)
+    options = get_options(clients, parallel)
 
     options.update(
         {
             "format": selector,
+            "match_filter": live_filter,
             "progress_hooks": [
                 progress_hook,
                 record_path,
@@ -1530,18 +2329,23 @@ def _download_with_clients(url, clients):
     )
 
     with yt_dlp.YoutubeDL(options) as ydl:
-        diagnostic(
-            f"yt-dlp loaded {len(ydl.cookiejar)} cookie entries."
+        info = ydl.extract_info(
+            url,
+            download=True,
         )
 
-        try:
-            info = ydl.extract_info(
-                url,
-                download=True,
+        if info and live_filter(info):
+            raise WorkerError(
+                "This is a live stream or an upcoming premiere. "
+                "It can be downloaded after it has ended."
             )
 
-        except DownloadError as exc:
-            raise exc
+        thumbnail = None
+
+        if info and selected:
+            set_stage("Thumbnail")
+
+            thumbnail = make_thumbnail(ydl, info)
 
     if not info:
         raise WorkerError(
@@ -1569,42 +2373,16 @@ def _download_with_clients(url, clients):
         or "YouTube"
     )
 
+    duration = positive_number(info.get("duration"))
+
+    width = height = 0
+
     if JOB.get("mode") == "audio":
-        codec = (
-            audio.get("acodec")
-            or ""
-        ).lower()
-
-        extension = (
-            "opus"
-            if codec.startswith("opus")
-            else (
-                "m4a"
-                if codec.startswith(
-                    ("mp4a", "aac")
-                )
-                else "mka"
-            )
+        output, quality, converted = _audio_output(
+            audio,
+            audio_path,
+            info,
         )
-
-        output = ROOT / (
-            f"media.{extension}"
-        )
-
-        run_ffmpeg(
-            [
-                "-i",
-                str(audio_path),
-                "-map",
-                "0:a:0",
-                "-vn",
-                "-c:a",
-                "copy",
-                str(output),
-            ]
-        )
-
-        quality = codec
 
     else:
         video = choice["video"]
@@ -1618,79 +2396,24 @@ def _download_with_clients(url, clients):
             str(video["format_id"])
         ]
 
-        extension = (
-            "mkv"
-            if JOB.get("vf") == "auto"
-            else JOB.get("vf")
+        output, quality, converted = _video_output(
+            video,
+            audio,
+            video_path,
+            audio_path,
         )
 
-        if extension not in (
-            "mkv",
-            "mp4",
-            "webm",
-        ):
-            extension = "mkv"
+        width = int(positive_number(video.get("width")))
+        height = int(positive_number(video.get("height")))
 
-        output = ROOT / (
-            f"media.{extension}"
-        )
+    set_stage("Output verification")
 
-        if video_path == audio_path:
-            arguments = [
-                "-i",
-                str(video_path),
-                "-map",
-                "0:v:0",
-                "-map",
-                "0:a:0",
-            ]
-
-        else:
-            arguments = [
-                "-i",
-                str(video_path),
-                "-i",
-                str(audio_path),
-                "-map",
-                "0:v:0",
-                "-map",
-                "1:a:0",
-            ]
-
-        arguments.extend(
-            [
-                "-c:v",
-                "copy",
-                "-c:a",
-                "copy",
-            ]
-        )
-
-        if extension == "mp4":
-            arguments.extend(
-                [
-                    "-movflags",
-                    "+faststart",
-                ]
-            )
-
-        arguments.append(
-            str(output)
-        )
-
-        run_ffmpeg(arguments)
-
-        quality = (
-            f"{video.get('width')}x"
-            f"{video.get('height')} "
-            f"{video.get('vcodec') or 'Original'}"
-        )
-
-    verify_output(output)
+    verify_output(output, duration)
 
     total_size = sum(
         path.stat().st_size
         for path in set(paths.values())
+        if path.exists()
     )
 
     emit(
@@ -1710,10 +2433,22 @@ def _download_with_clients(url, clients):
         "filename": output.name,
         "title": title[:500],
         "quality": quality,
+        "converted": bool(converted),
+        "duration": int(duration),
+        "width": width,
+        "height": height,
+        "uploader": str(
+            info.get("artist")
+            or info.get("uploader")
+            or info.get("channel")
+            or ""
+        )[:200],
+        "thumbnail": thumbnail or "",
+        "webpage_url": str(info.get("webpage_url") or url)[:300],
     }
 
 
-def download_media(url):
+def _download_any_client(url, parallel):
     """Download with the first client set that works (see client_candidates)."""
     failures = []
 
@@ -1721,10 +2456,12 @@ def download_media(url):
         label = ",".join(clients) if clients else "yt-dlp default"
 
         try:
-            return _download_with_clients(url, clients)
+            return _download_with_clients(url, clients, parallel)
 
         except DownloadError as exc:
-            if not _retryable_failure(full_error_text(exc)):
+            text = full_error_text(exc)
+
+            if not _retryable_failure(text):
                 raise
             failures.append(f"{label}: {classify_error(exc)}")
             warning(f"Client set {label} got no usable formats, trying the next one.")
@@ -1737,31 +2474,276 @@ def download_media(url):
 
     raise WorkerError(
         "YouTube returned no usable player formats with any client set ("
-        + " | ".join(failures)
+        + " | ".join(failures[-4:])
         + "). This commonly occurs when the server IP is blocked or a PO token is required."
     )
 
 
+def download_media(url):
+    """Parallel ranged download first; on failure the old single-connection way.
+    Network errors are retried DOWNLOAD_ATTEMPTS times (partial files are resumed)."""
+    attempts = max(
+        1,
+        int(getattr(config, "DOWNLOAD_ATTEMPTS", 3)),
+    )
+
+    modes = [True, False] if fragment_connections() > 1 else [False]
+
+    last_error = None
+
+    for parallel in modes:
+        for attempt in range(1, attempts + 1):
+            try:
+                return _download_any_client(url, parallel)
+
+            except (DownloadError, WorkerError) as exc:
+                text = (
+                    full_error_text(exc)
+                    if isinstance(exc, DownloadError)
+                    else str(exc)
+                )
+
+                last_error = exc
+
+                if _fatal_failure(text):
+                    raise
+
+                if isinstance(exc, WorkerError) and not _network_failure(text):
+                    raise
+
+                if _network_failure(text) and attempt < attempts:
+                    delay = min(30, 3 * 2 ** (attempt - 1))
+
+                    warning(
+                        f"Network failure (attempt {attempt}/{attempts}), "
+                        f"retrying in {delay}s."
+                    )
+
+                    time.sleep(delay)
+                    continue
+
+                break
+
+        if parallel and len(modes) > 1:
+            warning(
+                "Parallel download failed, retrying once with a single connection."
+            )
+
+            clean_partials()
+
+    if last_error is not None:
+        raise last_error
+
+    raise WorkerError("The download failed.")
+
+
+def summarize_video(info, clients, url):
+    formats = info.get("formats") or []
+
+    usable = usable_formats(formats)
+
+    duration = positive_number(info.get("duration"))
+
+    videos = [
+        fmt
+        for fmt in usable
+        if has_video(fmt)
+    ]
+
+    audio_only = [
+        fmt
+        for fmt in usable
+        if has_audio(fmt)
+        and not has_video(fmt)
+    ]
+
+    best_audio = (
+        max(audio_only, key=audio_rank)
+        if audio_only
+        else None
+    )
+
+    audio_size = (
+        estimated_size(best_audio, duration)
+        if best_audio
+        else 0
+    )
+
+    groups = {}
+
+    for fmt in videos:
+        groups.setdefault(
+            quality_height(fmt),
+            [],
+        ).append(fmt)
+
+    heights = []
+
+    for height, candidates in groups.items():
+        chosen = max(candidates, key=video_rank)
+
+        size = estimated_size(chosen, duration)
+
+        if not has_audio(chosen):
+            size += audio_size
+
+        heights.append(
+            {
+                "height": int(height),
+                "fps": int(max(positive_number(fmt.get("fps")) for fmt in candidates)),
+                "size": int(size),
+                "hdr": any(not is_sdr(fmt) for fmt in candidates),
+                "codecs": sorted({video_family(fmt) for fmt in candidates}),
+            }
+        )
+
+    heights.sort(
+        key=lambda item: item["height"],
+        reverse=True,
+    )
+
+    width = int(positive_number(info.get("width")))
+    height = int(positive_number(info.get("height")))
+
+    if videos:
+        top = max(videos, key=lambda fmt: (quality_height(fmt), video_rank(fmt)))
+        width = int(positive_number(top.get("width"))) or width
+        height = int(positive_number(top.get("height"))) or height
+
+    short = (
+        "/shorts/" in str(info.get("original_url") or url)
+        or str(info.get("media_type") or "").lower() == "short"
+        or (height > width > 0 and 0 < duration <= 180)
+    )
+
+    return {
+        "kind": "video",
+        "title": str(info.get("title") or "YouTube")[:500],
+        "uploader": str(
+            info.get("uploader")
+            or info.get("channel")
+            or ""
+        )[:200],
+        "duration": int(duration),
+        "is_live": bool(live_filter(info)),
+        "short": bool(short),
+        "width": width,
+        "height": height,
+        "max_height": heights[0]["height"] if heights else 0,
+        "heights": heights,
+        "audio_size": int(audio_size),
+        "audio_abr": int(audio_bitrate(best_audio)) if best_audio else 0,
+        "clients": list(clients),
+        "webpage_url": str(info.get("webpage_url") or url)[:300],
+    }
+
+
+def probe_media(url):
+    """Formats of one video for the quality menu.
+
+    yt-dlp's default client set is tried first; when it only returns a low-quality stream
+    (the "single 360p" case) the next client sets are tried and the richest result is kept."""
+    best = None
+    failures = []
+
+    def probe_selector(context):
+        usable = usable_formats(context.get("formats") or [])
+
+        if usable:
+            yield max(
+                usable,
+                key=lambda fmt: positive_number(fmt.get("tbr")),
+            )
+
+    for clients in client_candidates():
+        label = ",".join(clients) if clients else "yt-dlp default"
+
+        options = get_options(clients, parallel=False)
+
+        options.update(
+            {
+                "skip_download": True,
+                "format": probe_selector,
+                "ignore_no_formats_error": True,
+            }
+        )
+
+        set_stage("YouTube format discovery")
+
+        try:
+            with yt_dlp.YoutubeDL(options) as ydl:
+                info = ydl.extract_info(
+                    url,
+                    download=False,
+                )
+
+        except DownloadError as exc:
+            text = full_error_text(exc)
+
+            if not _retryable_failure(text):
+                raise
+
+            failures.append(f"{label}: {classify_error(exc)}")
+            warning(f"Client set {label} returned no formats, trying the next one.")
+            continue
+
+        if not info:
+            continue
+
+        summary = summarize_video(info, clients, url)
+
+        if summary["is_live"]:
+            return summary
+
+        if not summary["heights"] and not summary["audio_size"] and not usable_formats(info.get("formats")):
+            failures.append(f"{label}: no usable formats")
+            continue
+
+        if best is None or summary["max_height"] > best["max_height"]:
+            best = summary
+
+        if best["max_height"] > 360:
+            break
+
+    if best is None:
+        raise WorkerError(
+            "YouTube returned no usable player formats with any client set ("
+            + " | ".join(failures[-4:])
+            + "). This commonly occurs when the server IP is blocked or a PO token is required."
+        )
+
+    diagnostic(
+        "Qualities offered: "
+        + ", ".join(f"{item['height']}p" for item in best["heights"])
+    )
+
+    return best
+
+
 def playlist_entries(url):
-    options = get_options()
+    options = get_options(parallel=False)
+
+    limit = int(
+        getattr(
+            config,
+            "MAX_PLAYLIST_ITEMS",
+            0,
+        ) or 0
+    )
 
     options.update(
         {
             "extract_flat": "in_playlist",
             "skip_download": True,
             "noplaylist": False,
-            "playlistend": max(
-                1,
-                int(
-                    getattr(
-                        config,
-                        "MAX_PLAYLIST_ITEMS",
-                        15,
-                    )
-                ),
-            ),
+            "lazy_playlist": False,
         }
     )
+
+    if limit > 0:
+        options["playlistend"] = limit
+
+    set_stage("YouTube playlist extraction")
 
     with yt_dlp.YoutubeDL(options) as ydl:
         info = ydl.extract_info(
@@ -1775,29 +2757,68 @@ def playlist_entries(url):
         )
 
     entries = []
+    seen = set()
 
-    for entry in info.get("entries") or []:
-        if not entry:
-            continue
+    def collect(items, depth=0):
+        for entry in items or []:
+            if not entry:
+                continue
 
-        video_id = entry.get("id") or ""
+            if entry.get("_type") == "playlist" and depth < 2:
+                collect(entry.get("entries"), depth + 1)
+                continue
 
-        if re.fullmatch(
-            r"[A-Za-z0-9_-]{11}",
-            video_id,
-        ):
+            video_id = str(entry.get("id") or "")
+
+            if not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
+                match = re.search(
+                    r"(?:v=|/shorts/|youtu\.be/|/live/)([A-Za-z0-9_-]{11})",
+                    str(entry.get("url") or ""),
+                )
+
+                video_id = match.group(1) if match else ""
+
+            if not video_id or video_id in seen:
+                continue
+
+            if entry.get("live_status") in ("is_live", "is_upcoming"):
+                continue
+
+            seen.add(video_id)
+
             entries.append(
                 "https://www.youtube.com/watch?v="
                 + video_id
             )
+
+            if limit > 0 and len(entries) >= limit:
+                return
+
+    collect(info.get("entries"))
 
     if not entries:
         raise WorkerError(
             "The playlist contains no accessible videos."
         )
 
+    total = int(
+        positive_number(info.get("playlist_count"))
+        or len(entries)
+    )
+
     return {
         "entries": entries,
+        "title": str(
+            info.get("title")
+            or info.get("playlist_title")
+            or "YouTube playlist"
+        )[:300],
+        "uploader": str(
+            info.get("uploader")
+            or info.get("channel")
+            or ""
+        )[:200],
+        "total": max(total, len(entries)),
     }
 
 
@@ -1835,6 +2856,11 @@ def main():
 
         if operation == "playlist":
             result = playlist_entries(
+                JOB["url"]
+            )
+
+        elif operation == "probe":
+            result = probe_media(
                 JOB["url"]
             )
 
