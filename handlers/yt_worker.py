@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import os
@@ -9,33 +10,54 @@ import subprocess
 import sys
 import time
 
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 import yt_dlp
 
 from yt_dlp.cookies import YoutubeDLCookieJar
+from yt_dlp.utils import DownloadError
 
 from services import variables as config
 
 
+# ============================================================
+# CONSTANTS
+# ============================================================
+
 MIB = 1024 * 1024
+GIB = 1024 * MIB
 
 JOB = {}
+
 ROOT = None
 COOKIE_FILE = None
+NODE_PATH = None
+
+STAGE = "Initialization"
 
 LAST_PROGRESS = 0.0
 
 STREAM_TOTALS = {}
 STREAM_DONE = {}
-STREAM_FINISHED = set()
 
-LAST_WARNING = ""
+DIAGNOSTIC_ERRORS = []
+DIAGNOSTIC_WARNINGS = []
 
+MAX_DIAGNOSTICS = 15
+
+
+# ============================================================
+# EXCEPTIONS
+# ============================================================
 
 class WorkerError(Exception):
-    """A safe error that can be displayed to the requesting user."""
+    """A safe, user-facing worker error."""
 
+
+# ============================================================
+# WORKER COMMUNICATION
+# ============================================================
 
 def emit(event, **values):
     payload = {
@@ -48,44 +70,375 @@ def emit(event, **values):
             payload,
             ensure_ascii=True,
             separators=(",", ":"),
+            allow_nan=False,
         ),
         flush=True,
     )
 
 
-def positive_number(value):
-    try:
-        value = float(value)
+def diagnostic(message):
+    emit(
+        "diagnostic",
+        message=sanitize(message),
+    )
 
-        if math.isfinite(value) and value > 0:
-            return value
 
-    except (TypeError, ValueError):
-        pass
+def warning(message):
+    emit(
+        "warning",
+        message=sanitize(message),
+    )
 
-    return 0.0
+
+def set_stage(stage):
+    global STAGE
+
+    STAGE = stage
+
+    diagnostic(
+        f"Stage: {stage}"
+    )
+
+
+# ============================================================
+# SAFE DIAGNOSTIC LOGGING
+# ============================================================
+
+def sanitize(value, limit=1000):
+    """
+    Remove common sensitive values from diagnostics.
+
+    Never intentionally print raw cookies, HTTP headers,
+    proxy credentials, signed media URLs or environment values.
+    """
+
+    text = str(value or "")
+
+    # Remove ANSI terminal formatting.
+    text = re.sub(
+        r"\x1b\[[0-9;]*[A-Za-z]",
+        "",
+        text,
+    )
+
+    # Redact sensitive HTTP headers.
+    text = re.sub(
+        r"(?im)^\s*"
+        r"(?:cookie|set-cookie|authorization|proxy-authorization)"
+        r"\s*[:=].*$",
+        "[sensitive header removed]",
+        text,
+    )
+
+    # Avoid logging tab-separated cookie records.
+    text = "\n".join(
+        "[cookie record removed]"
+        if line.count("\t") >= 5
+        else line
+        for line in text.splitlines()
+    )
+
+    # Remove URLs, including signed googlevideo URLs.
+    text = re.sub(
+        r"(?i)\b(?:https?|socks4a?|socks5h?)://[^\s<>\"']+",
+        "[URL removed]",
+        text,
+    )
+
+    # Remove common token and cookie assignments.
+    text = re.sub(
+        r"(?i)\b("
+        r"SID|HSID|SSID|APISID|SAPISID|"
+        r"LOGIN_INFO|"
+        r"__Secure-[A-Za-z0-9_-]+|"
+        r"authorization|cookie|"
+        r"access_token|refresh_token|"
+        r"po_token|pot|signature|sig|"
+        r"password|passwd|token"
+        r")\s*=\s*[^&\s;,]+",
+        r"\1=[REDACTED]",
+        text,
+    )
+
+    # Remove unusually long opaque values.
+    text = re.sub(
+        r"[A-Za-z0-9_-]{80,}",
+        "[opaque value removed]",
+        text,
+    )
+
+    # Remove known local paths.
+    if ROOT:
+        text = text.replace(
+            str(ROOT),
+            "[task directory]",
+        )
+
+    if COOKIE_FILE:
+        text = text.replace(
+            str(COOKIE_FILE),
+            "[cookie file]",
+        )
+
+    source = JOB.get("cookie_source")
+
+    if source:
+        text = text.replace(
+            str(source),
+            "[cookie source]",
+        )
+
+    text = " ".join(text.split())
+
+    return text[:limit]
+
+
+def remember(collection, message):
+    message = sanitize(message)
+
+    if not message:
+        return
+
+    if message not in collection:
+        collection.append(message)
+
+    if len(collection) > MAX_DIAGNOSTICS:
+        del collection[0]
+
+
+class WorkerLogger:
+    """
+    yt-dlp logger that preserves useful extraction errors
+    without forwarding raw debug traffic.
+    """
+
+    def debug(self, message):
+        text = str(message or "").strip()
+
+        if text.startswith("[debug]"):
+            return
+
+        lower = text.lower()
+
+        allowed = (
+            "downloading webpage",
+            "downloading player",
+            "downloading api json",
+            "downloading player api json",
+            "downloading m3u8 information",
+            "downloading initial data",
+            "extracting url",
+            "extracting information",
+            "solving js challenges",
+            "downloading javascript",
+            "downloading client config",
+        )
+
+        if any(marker in lower for marker in allowed):
+            diagnostic(text)
+
+    def info(self, message):
+        self.debug(message)
+
+    def warning(self, message):
+        message = sanitize(message)
+
+        if not message:
+            return
+
+        if message not in DIAGNOSTIC_WARNINGS:
+            warning(
+                f"yt-dlp warning: {message}"
+            )
+
+        remember(
+            DIAGNOSTIC_WARNINGS,
+            message,
+        )
+
+    def error(self, message):
+        message = sanitize(message)
+
+        if not message:
+            return
+
+        if message not in DIAGNOSTIC_ERRORS:
+            warning(
+                f"yt-dlp error: {message}"
+            )
+
+        remember(
+            DIAGNOSTIC_ERRORS,
+            message,
+        )
+
+
+# ============================================================
+# EXCEPTION INSPECTION
+# ============================================================
+
+def exception_details(error):
+    """
+    Extract the original exception from yt-dlp DownloadError,
+    including its exc_info, cause and context.
+    """
+
+    pending = [error]
+
+    visited = set()
+
+    details = []
+
+    while pending and len(visited) < 15:
+        current = pending.pop(0)
+
+        if not isinstance(current, BaseException):
+            continue
+
+        identity = id(current)
+
+        if identity in visited:
+            continue
+
+        visited.add(identity)
+
+        description = sanitize(
+            str(current),
+            limit=900,
+        )
+
+        if description:
+            entry = (
+                f"{type(current).__name__}: "
+                f"{description}"
+            )
+
+            if entry not in details:
+                details.append(entry)
+
+        exc_info = getattr(
+            current,
+            "exc_info",
+            None,
+        )
+
+        if (
+            isinstance(exc_info, tuple)
+            and len(exc_info) >= 2
+            and isinstance(exc_info[1], BaseException)
+        ):
+            pending.append(exc_info[1])
+
+        for attribute in (
+            "cause",
+            "__cause__",
+            "__context__",
+        ):
+            nested = getattr(
+                current,
+                attribute,
+                None,
+            )
+
+            if isinstance(nested, BaseException):
+                pending.append(nested)
+
+    return details
+
+
+def error_text(error):
+    details = exception_details(error)
+
+    details.extend(
+        DIAGNOSTIC_ERRORS[-4:]
+    )
+
+    return " | ".join(details)
+
+
+def is_transient(error):
+    text = error_text(error).lower()
+
+    permanent = (
+        "http error 403",
+        "http error 429",
+        "sign in to confirm",
+        "not a bot",
+        "private video",
+        "video unavailable",
+        "members-only",
+        "no space left",
+        "cookies are no longer valid",
+        "requested format",
+        "invalid cookie",
+        "age-restricted",
+        "geo restricted",
+        "not available in your country",
+    )
+
+    if any(item in text for item in permanent):
+        return False
+
+    temporary = (
+        "timed out",
+        "timeout",
+        "connection reset",
+        "connection aborted",
+        "connection refused",
+        "temporary failure",
+        "remote end closed",
+        "remote disconnected",
+        "network is unreachable",
+        "http error 500",
+        "http error 502",
+        "http error 503",
+        "http error 504",
+        "incomplete read",
+        "incompleteread",
+        "content too short",
+        "name resolution",
+    )
+
+    return any(
+        item in text
+        for item in temporary
+    )
 
 
 def classify_error(error):
     if isinstance(error, WorkerError):
         return str(error)
 
-    text = str(error).lower()
+    details = error_text(error)
+
+    text = details.lower()
+
+    warnings = " ".join(
+        DIAGNOSTIC_WARNINGS[-5:]
+    ).lower()
 
     if "no space left" in text or "errno 28" in text:
-        return "Insufficient disk space."
+        return (
+            "Insufficient server disk space. "
+            "Free storage and retry."
+        )
 
     if "permission denied" in text:
-        return "The download directory is not writable."
+        return (
+            "The download directory or cookie file "
+            "is not accessible."
+        )
 
     if (
         "cookies are no longer valid" in text
         or "cookies have expired" in text
         or "cookies have been rotated" in text
+        or "cookies are no longer valid" in warnings
     ):
         return (
-            "YouTube cookies have expired or been rotated. "
-            "Upload fresh cookies through /botsettings."
+            "YouTube rejected the saved cookies. "
+            "Upload a fresh signed-in cookies.txt "
+            "through /botsettings."
         )
 
     if (
@@ -95,8 +448,8 @@ def classify_error(error):
         or "authentication required" in text
     ):
         return (
-            "YouTube rejected the current authenticated session. "
-            "Check the uploaded cookies."
+            "YouTube rejected the authenticated session. "
+            "Check the uploaded cookies and account access."
         )
 
     if "private video" in text:
@@ -105,22 +458,90 @@ def classify_error(error):
             "YouTube account does not have access."
         )
 
-    if "members-only" in text or "members only" in text:
-        return "The configured account cannot access this video."
-
-    if "age-restricted" in text or "confirm your age" in text:
-        return "YouTube requires an eligible authenticated account."
-
-    if "http error 403" in text or "403 forbidden" in text:
+    if (
+        "members-only" in text
+        or "members only" in text
+        or "join this channel" in text
+    ):
         return (
-            "YouTube refused media access (HTTP 403). "
-            "Check the session and downloader dependencies."
+            "The configured YouTube account does not "
+            "have access to this members-only video."
         )
 
-    if "http error 429" in text or "too many requests" in text:
+    if (
+        "age-restricted" in text
+        or "confirm your age" in text
+    ):
+        return (
+            "YouTube requires an eligible authenticated "
+            "account to access this video."
+        )
+
+    if (
+        "http error 403" in text
+        or "403 forbidden" in text
+    ):
+        return (
+            "YouTube refused access (HTTP 403). "
+            "Check the authenticated session, media access "
+            "and yt-dlp installation."
+        )
+
+    if (
+        "http error 429" in text
+        or "too many requests" in text
+    ):
         return (
             "YouTube rate-limited the server (HTTP 429). "
-            "Wait before trying again."
+            "Wait before retrying."
+        )
+
+    if "http error 404" in text:
+        return (
+            "YouTube returned HTTP 404. "
+            "The requested resource was not found."
+        )
+
+    if (
+        "http error 500" in text
+        or "http error 502" in text
+        or "http error 503" in text
+        or "http error 504" in text
+    ):
+        return (
+            "YouTube returned a temporary server error. "
+            "Retry later."
+        )
+
+    if (
+        "ssl" in text
+        or "certificate verify failed" in text
+    ):
+        return (
+            "The server could not establish a verified "
+            "HTTPS connection to YouTube."
+        )
+
+    if (
+        "name resolution" in text
+        or "getaddrinfo" in text
+        or "name or service not known" in text
+    ):
+        return (
+            "The hosting server could not resolve "
+            "YouTube's network address."
+        )
+
+    if (
+        "timed out" in text
+        or "timeout" in text
+        or "connection reset" in text
+        or "connection refused" in text
+        or "network is unreachable" in text
+    ):
+        return (
+            "The network connection to YouTube failed "
+            "after retrying."
         )
 
     if (
@@ -131,124 +552,174 @@ def classify_error(error):
     ):
         return (
             "YouTube JavaScript processing failed. "
-            "Check Node.js and yt-dlp-ejs."
+            "Check Node.js, yt-dlp and yt-dlp-ejs."
         )
 
     if (
         "requested format" in text
         or "no video formats" in text
         or "only images" in text
+        or "no formats" in text
     ):
-        if LAST_WARNING:
-            return LAST_WARNING
+        if (
+            "challenge" in warnings
+            or "javascript" in warnings
+            or "signature" in warnings
+        ):
+            return (
+                "No usable streams were returned after "
+                "JavaScript challenge processing."
+            )
 
-        return "No usable YouTube media formats were returned."
+        if "po token" in warnings:
+            return (
+                "YouTube requires additional media "
+                "authorization for the available streams."
+            )
+
+        return (
+            "YouTube returned no usable media formats. "
+            "Try Original / MKV and Best available."
+        )
 
     if (
         "video unavailable" in text
         or "video has been removed" in text
         or "not available in your country" in text
     ):
-        return "This video is unavailable to the configured account."
+        return (
+            "The requested video is unavailable "
+            "to the configured account or server."
+        )
+
+    if "unsupported url" in text:
+        return "The supplied YouTube URL is unsupported."
 
     if (
-        "timed out" in text
-        or "connection reset" in text
-        or "connection refused" in text
-        or "temporary failure" in text
-        or "remote end closed" in text
+        "failed to extract" in text
+        or "unable to extract" in text
     ):
-        return "The network connection to YouTube failed."
+        return (
+            "yt-dlp could not extract YouTube video information. "
+            "Check the detailed Render diagnostics."
+        )
 
     if "ffmpeg" in text:
-        return "FFmpeg could not process the selected streams."
+        return (
+            "FFmpeg could not process the selected streams."
+        )
 
     if "cookie" in text:
         return (
-            "Unable to load the YouTube cookie file. "
-            "Upload a fresh Netscape cookies.txt file."
+            "The YouTube cookie file could not be loaded. "
+            "Upload a valid Netscape cookies.txt file."
         )
 
-    if LAST_WARNING:
-        return LAST_WARNING
-
+    # Keep the actual diagnostics in Render, not in Telegram.
     return (
-        f"YouTube processing failed "
-        f"({type(error).__name__}). "
-        "Check the server diagnostic log."
+        f"{STAGE} failed ({type(error).__name__}). "
+        "The original sanitized error is available "
+        "in the Render logs."
     )
 
 
-class SafeLogger:
-    def debug(self, message):
-        pass
+# ============================================================
+# DEPENDENCY VALIDATION
+# ============================================================
 
-    def warning(self, message):
-        global LAST_WARNING
+def dependency_version(package):
+    try:
+        return version(package)
 
-        text = str(message).lower()
+    except PackageNotFoundError:
+        raise WorkerError(
+            f"Required dependency {package} is not installed. "
+            "Rebuild the Docker image."
+        ) from None
 
-        if (
-            "challenge" in text
-            or "signature" in text
-            or "javascript" in text
-        ):
-            LAST_WARNING = (
-                "YouTube JavaScript challenge processing failed. "
-                "Check Node.js and yt-dlp-ejs."
-            )
 
-        elif "po token" in text:
-            LAST_WARNING = (
-                "YouTube requires additional media authorization "
-                "for the available formats."
-            )
+def verify_dependencies():
+    global NODE_PATH
 
-        elif (
-            "cookies" in text
-            and (
-                "expired" in text
-                or "rotated" in text
-                or "no longer valid" in text
-            )
-        ):
-            LAST_WARNING = (
-                "YouTube rejected the saved cookies. "
-                "Upload a fresh cookie export."
-            )
+    set_stage("Dependency verification")
 
-        else:
-            return
+    downloader_version = dependency_version(
+        "yt-dlp"
+    )
 
-        emit(
-            "warning",
-            message=LAST_WARNING,
+    ejs_version = dependency_version(
+        "yt-dlp-ejs"
+    )
+
+    diagnostic(
+        f"yt-dlp version: {downloader_version}"
+    )
+
+    diagnostic(
+        f"yt-dlp-ejs version: {ejs_version}"
+    )
+
+    NODE_PATH = shutil.which("node")
+
+    if not NODE_PATH:
+        raise WorkerError(
+            "Node.js is missing from the server."
         )
 
-    def error(self, message):
-        text = str(message).lower()
+    try:
+        result = subprocess.run(
+            [
+                NODE_PATH,
+                "--version",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=True,
+        )
 
-        if any(
-            marker in text
-            for marker in (
-                "403",
-                "429",
-                "sign in",
-                "cookie",
-                "javascript",
-                "format",
-                "timed out",
-            )
-        ):
-            emit(
-                "warning",
-                message=classify_error(
-                    RuntimeError(str(message))
-                ),
+    except (
+        OSError,
+        subprocess.SubprocessError,
+    ):
+        raise WorkerError(
+            "Node.js could not be executed."
+        ) from None
+
+    node_version = result.stdout.strip()
+
+    match = re.search(
+        r"v?(\d+)\.",
+        node_version,
+    )
+
+    if not match or int(match.group(1)) < 22:
+        raise WorkerError(
+            "Node.js 22 or newer is required."
+        )
+
+    diagnostic(
+        f"Node.js version: {node_version}"
+    )
+
+    for executable in ("ffmpeg", "ffprobe"):
+        if not shutil.which(executable):
+            raise WorkerError(
+                f"{executable} is missing from the server."
             )
 
+    diagnostic(
+        "FFmpeg and FFprobe available."
+    )
+
+
+# ============================================================
+# COOKIE MANAGEMENT
+# ============================================================
 
 def prepare_cookies():
+    set_stage("Cookie validation")
+
     source = Path(
         JOB["cookie_source"]
     ).expanduser().resolve()
@@ -274,20 +745,23 @@ def prepare_cookies():
                 "The YouTube cookie file exceeds 10 MiB."
             )
 
-        content = source.read_text(
-            encoding="utf-8-sig"
-        )
+        raw = source.read_bytes()
 
-    except UnicodeError:
+    except OSError:
+        raise WorkerError(
+            "Unable to read the configured YouTube cookies."
+        ) from None
+
+    try:
+        content = raw.decode("utf-8-sig")
+
+    except UnicodeDecodeError:
         raise WorkerError(
             "The YouTube cookie file must be UTF-8 text."
         ) from None
 
-    except OSError:
-        raise WorkerError(
-            "The configured YouTube cookie file cannot be read."
-        ) from None
-
+    # Only normalize line endings and a leading BOM.
+    # Do not reconstruct cookie entries, domains or attributes.
     content = (
         content.replace("\r\n", "\n")
         .replace("\r", "\n")
@@ -302,112 +776,82 @@ def prepare_cookies():
     ):
         raise WorkerError(
             "Invalid cookie format. "
-            "Use Netscape cookies.txt, not JSON."
+            "Use a Netscape cookies.txt export, not JSON."
         )
 
-    normalized = [
-        "# Netscape HTTP Cookie File"
-    ]
-
-    for line in content.splitlines():
-        if not line.strip():
-            continue
-
-        if line.startswith("#HttpOnly_"):
-            entry = line[len("#HttpOnly_"):]
-        elif line.startswith("#"):
-            continue
-        else:
-            entry = line
-
-        columns = entry.split("\t")
-
-        if len(columns) != 7:
-            raise WorkerError(
-                "Malformed Netscape cookie entry. "
-                "Export a fresh cookies.txt file."
-            )
-
-        domain = columns[0].lower().lstrip(".")
-
-        # Only retain relevant Google/YouTube domains.
-        if not any(
-            domain == suffix
-            or domain.endswith("." + suffix)
-            for suffix in (
-                "youtube.com",
-                "google.com",
-                "googlevideo.com",
-                "youtube-nocookie.com",
-            )
-        ):
-            continue
-
-        if columns[4]:
-            try:
-                expiration = float(columns[4])
-
-                if (
-                    not math.isfinite(expiration)
-                    or expiration < 0
-                ):
-                    raise ValueError
-
-                columns[4] = str(int(expiration))
-
-            except ValueError:
-                raise WorkerError(
-                    "A YouTube cookie has an invalid expiry date."
-                ) from None
-
-        normalized.append("\t".join(columns))
-
-    if len(normalized) == 1:
+    if "\x00" in content:
         raise WorkerError(
-            "No YouTube cookies were found in the uploaded file."
+            "The uploaded cookie file contains invalid data."
         )
 
-    fd = os.open(
-        destination,
-        os.O_CREAT | os.O_WRONLY | os.O_TRUNC,
-        0o600,
-    )
-
-    with os.fdopen(
-        fd,
-        "w",
-        encoding="utf-8",
-        newline="\n",
-    ) as output:
-        output.write("\n".join(normalized) + "\n")
+    if not content.endswith("\n"):
+        content += "\n"
 
     try:
-        jar = YoutubeDLCookieJar(str(destination))
-        jar.load()
+        descriptor = os.open(
+            destination,
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_TRUNC,
+            0o600,
+        )
 
-    except Exception:
+        with os.fdopen(
+            descriptor,
+            "w",
+            encoding="utf-8",
+            newline="\n",
+        ) as output:
+            output.write(content)
+
+        destination.chmod(0o600)
+
+    except OSError:
         raise WorkerError(
-            "yt-dlp could not parse the uploaded cookies."
+            "Unable to create an isolated cookie copy."
         ) from None
 
-    youtube_cookies = [
-        cookie
-        for cookie in jar
-        if (
-            cookie.domain.lstrip(".") == "youtube.com"
-            or cookie.domain.endswith(".youtube.com")
+    try:
+        jar = YoutubeDLCookieJar(
+            str(destination)
         )
-    ]
+
+        jar.load()
+
+    except Exception as exc:
+        diagnostic(
+            "Cookie parser error type: "
+            + type(exc).__name__
+        )
+
+        raise WorkerError(
+            "yt-dlp could not parse the Netscape cookie file. "
+            "Upload a fresh export."
+        ) from None
+
+    youtube_cookies = []
+
+    for cookie in jar:
+        domain = (
+            cookie.domain or ""
+        ).lower().lstrip(".")
+
+        if (
+            domain == "youtube.com"
+            or domain.endswith(".youtube.com")
+        ):
+            youtube_cookies.append(cookie)
 
     if not youtube_cookies:
         raise WorkerError(
-            "The cookie file contains no YouTube-domain cookies."
+            "No YouTube-domain cookies were found."
         )
 
     valid = [
         cookie
         for cookie in youtube_cookies
-        if cookie.value and not cookie.is_expired()
+        if cookie.value
+        and not cookie.is_expired()
     ]
 
     if not valid:
@@ -437,55 +881,156 @@ def prepare_cookies():
     if not authenticated:
         raise WorkerError(
             "No signed-in YouTube session cookies were detected. "
-            "Upload cookies exported from your signed-in account."
+            "Upload cookies from your signed-in account."
         )
 
-    emit(
-        "diagnostic",
-        message="YouTube cookie file validated.",
+    diagnostic(
+        "YouTube cookie file validated. "
+        f"Entries: {len(youtube_cookies)}. "
+        f"Non-expired: {len(valid)}."
+    )
+
+    diagnostic(
+        "Isolated cookie copy prepared. "
+        "Server authentication has not yet been verified."
     )
 
     return destination
 
 
+# ============================================================
+# YT-DLP OPTIONS
+# ============================================================
+
+def retry_delay(attempt):
+    return min(
+        20,
+        2 ** min(int(attempt), 4),
+    )
+
+
 def get_options():
-    return {
+    cache_directory = ROOT / "yt_cache"
+
+    cache_directory.mkdir(
+        mode=0o700,
+        exist_ok=True,
+    )
+
+    retries = max(
+        1,
+        min(
+            int(config.YTDLP_RETRIES),
+            10,
+        ),
+    )
+
+    timeout = max(
+        15,
+        int(config.YTDLP_SOCKET_TIMEOUT),
+    )
+
+    fragments = max(
+        1,
+        min(
+            int(
+                config.YTDLP_CONCURRENT_FRAGMENTS
+                or 2
+            ),
+            8,
+        ),
+    )
+
+    options = {
         "quiet": True,
         "no_warnings": False,
-        "logger": SafeLogger(),
+        "logger": WorkerLogger(),
+
+        "cookiefile": str(COOKIE_FILE),
+
+        "js_runtimes": {
+            "node": {
+                "path": NODE_PATH,
+            },
+        },
+
+        "cachedir": str(cache_directory),
+
         "noplaylist": True,
         "ignoreerrors": False,
+
         "continuedl": True,
-        "overwrites": True,
-        "retries": config.YTDLP_RETRIES,
-        "fragment_retries": config.YTDLP_RETRIES,
-        "extractor_retries": 3,
-        "socket_timeout": config.YTDLP_SOCKET_TIMEOUT,
-        "concurrent_fragment_downloads": max(
-            1,
-            config.YTDLP_CONCURRENT_FRAGMENTS or 2,
-        ),
-        "skip_unavailable_fragments": False,
-        "js_runtimes": {
-            "node": {},
-        },
-        "cookiefile": str(COOKIE_FILE),
-        "cachedir": False,
+        "overwrites": False,
         "nopart": False,
+
+        "retries": retries,
+        "fragment_retries": retries,
+        "extractor_retries": 3,
+        "file_access_retries": 3,
+
+        "retry_sleep_functions": {
+            "http": retry_delay,
+            "fragment": retry_delay,
+            "extractor": retry_delay,
+        },
+
+        "socket_timeout": timeout,
+
+        "concurrent_fragment_downloads": fragments,
+
+        "skip_unavailable_fragments": False,
+
         "fixup": "detect_or_warn",
+
         "noprogress": True,
         "progress_hooks": [progress_hook],
+
         "restrictfilenames": True,
+
         "outtmpl": str(
             ROOT / "stream_%(format_id)s.%(ext)s"
         ),
     }
 
+    chunk_size = int(
+        getattr(
+            config,
+            "YTDLP_CHUNK_SIZE_MB",
+            0,
+        )
+    )
+
+    if chunk_size > 0:
+        options["http_chunk_size"] = (
+            chunk_size * MIB
+        )
+
+    return options
+
+
+# ============================================================
+# MEDIA FORMAT UTILITIES
+# ============================================================
+
+def positive_number(value):
+    try:
+        value = float(value)
+
+        if math.isfinite(value) and value > 0:
+            return value
+
+    except (TypeError, ValueError):
+        pass
+
+    return 0.0
+
 
 def format_size(fmt):
     return int(
         positive_number(fmt.get("filesize"))
-        or positive_number(fmt.get("filesize_approx"))
+        or positive_number(
+            fmt.get("filesize_approx")
+        )
         or 0
     )
 
@@ -493,29 +1038,47 @@ def format_size(fmt):
 def has_video(fmt):
     return (
         fmt.get("vcodec") not in (None, "none")
-        and positive_number(fmt.get("width")) > 0
-        and positive_number(fmt.get("height")) > 0
+        and positive_number(
+            fmt.get("width")
+        ) > 0
+        and positive_number(
+            fmt.get("height")
+        ) > 0
     )
 
 
 def has_audio(fmt):
-    return fmt.get("acodec") not in (None, "none")
+    return (
+        fmt.get("acodec") not in (None, "none")
+    )
 
 
 def resolution(fmt):
     return min(
-        int(positive_number(fmt.get("width"))),
-        int(positive_number(fmt.get("height"))),
+        int(
+            positive_number(
+                fmt.get("width")
+            )
+        ),
+        int(
+            positive_number(
+                fmt.get("height")
+            )
+        ),
     )
 
 
 def audio_bitrate(fmt):
-    value = positive_number(fmt.get("abr"))
+    bitrate = positive_number(
+        fmt.get("abr")
+    )
 
-    if not value and not has_video(fmt):
-        value = positive_number(fmt.get("tbr"))
+    if not bitrate and not has_video(fmt):
+        bitrate = positive_number(
+            fmt.get("tbr")
+        )
 
-    return value
+    return bitrate
 
 
 def video_rank(fmt):
@@ -529,13 +1092,22 @@ def video_rank(fmt):
 
     return (
         resolution(fmt),
+
         positive_number(fmt.get("width"))
         * positive_number(fmt.get("height")),
+
         positive_number(fmt.get("fps")),
-        hdr_rank.get(fmt.get("dynamic_range"), 0),
+
+        hdr_rank.get(
+            fmt.get("dynamic_range"),
+            0,
+        ),
+
         positive_number(fmt.get("quality")),
+
         positive_number(fmt.get("vbr"))
         or positive_number(fmt.get("tbr")),
+
         not has_audio(fmt),
     )
 
@@ -543,55 +1115,37 @@ def video_rank(fmt):
 def audio_rank(fmt):
     return (
         fmt.get("language_preference") or 0,
-        positive_number(fmt.get("audio_channels")),
+
+        positive_number(
+            fmt.get("audio_channels")
+        ),
+
         audio_bitrate(fmt),
-        positive_number(fmt.get("asr")),
+
+        positive_number(
+            fmt.get("asr")
+        ),
+
         not has_video(fmt),
     )
 
 
-def compatible_audio(fmt):
-    codec = (fmt.get("acodec") or "").lower()
-
-    requested = JOB["af"]
-
-    if requested == "m4a":
-        if not codec.startswith(("mp4a", "aac")):
-            return False
-
-    if requested == "opus":
-        if not codec.startswith("opus"):
-            return False
-
-    if JOB["mode"] == "video":
-        container = JOB["vf"]
-
-        if container == "webm":
-            if not codec.startswith(("opus", "vorbis")):
-                return False
-
-        if container == "mp4":
-            if not codec.startswith(
-                ("mp4a", "aac", "opus", "alac")
-            ):
-                return False
-
-    minimum = int(JOB["aq"])
-
-    if minimum and audio_bitrate(fmt) < minimum:
-        return False
-
-    return True
-
-
 def compatible_video(fmt):
-    codec = (fmt.get("vcodec") or "").lower()
+    codec = (
+        fmt.get("vcodec") or ""
+    ).lower()
 
     container = JOB["vf"]
 
     if container == "webm":
         if not codec.startswith(
-            ("vp8", "vp9", "vp09", "av01", "av1")
+            (
+                "vp8",
+                "vp9",
+                "vp09",
+                "av01",
+                "av1",
+            )
         ):
             return False
 
@@ -616,22 +1170,49 @@ def compatible_video(fmt):
     return resolution(fmt) >= minimum
 
 
-def check_disk(required):
-    if not config.CHECK_DISK_SPACE:
-        return
+def compatible_audio(fmt):
+    codec = (
+        fmt.get("acodec") or ""
+    ).lower()
 
-    free = shutil.disk_usage(ROOT).free
+    requested = JOB["af"]
 
-    margin = config.DISK_MARGIN_MB * MIB
+    if requested == "m4a":
+        if not codec.startswith(
+            ("mp4a", "aac")
+        ):
+            return False
 
-    required = int(required) + margin
+    if requested == "opus":
+        if not codec.startswith("opus"):
+            return False
 
-    if free < required:
-        raise WorkerError(
-            "Insufficient disk space. "
-            f"Required: {required / (1024 ** 3):.2f}GB. "
-            f"Available: {free / (1024 ** 3):.2f}GB."
-        )
+    if JOB["mode"] == "video":
+        container = JOB["vf"]
+
+        if container == "webm":
+            if not codec.startswith(
+                ("opus", "vorbis")
+            ):
+                return False
+
+        if container == "mp4":
+            if not codec.startswith(
+                (
+                    "mp4a",
+                    "aac",
+                    "opus",
+                    "alac",
+                )
+            ):
+                return False
+
+    minimum = int(JOB["aq"])
+
+    if minimum and audio_bitrate(fmt) < minimum:
+        return False
+
+    return True
 
 
 def choose_formats(formats):
@@ -644,30 +1225,58 @@ def choose_formats(formats):
         and fmt.get("protocol") != "mhtml"
     ]
 
+    all_videos = [
+        fmt
+        for fmt in usable
+        if has_video(fmt)
+    ]
+
+    all_audios = [
+        fmt
+        for fmt in usable
+        if has_audio(fmt)
+    ]
+
+    diagnostic(
+        f"Formats detected: {len(formats)}. "
+        f"Usable: {len(usable)}. "
+        f"Video: {len(all_videos)}. "
+        f"Audio: {len(all_audios)}."
+    )
+
     if not usable:
         raise WorkerError(
-            LAST_WARNING
-            or "YouTube returned no usable media streams."
+            "YouTube returned no usable media formats. "
+            "Check the extraction warnings in Render."
         )
 
     audio_candidates = [
         fmt
-        for fmt in usable
-        if has_audio(fmt)
-        and compatible_audio(fmt)
+        for fmt in all_audios
+        if compatible_audio(fmt)
     ]
+
+    if not audio_candidates:
+        highest_audio = max(
+            (
+                audio_bitrate(fmt)
+                for fmt in all_audios
+            ),
+            default=0,
+        )
+
+        raise WorkerError(
+            "No audio stream matches the requested "
+            "codec and minimum bitrate. "
+            f"Highest detected bitrate: "
+            f"{highest_audio:.0f} kbps."
+        )
 
     audio_only = [
         fmt
         for fmt in audio_candidates
         if not has_video(fmt)
     ]
-
-    if not audio_candidates:
-        raise WorkerError(
-            "No audio stream matches the selected codec "
-            "and minimum bitrate. Choose Original / Best available."
-        )
 
     if JOB["mode"] == "audio":
         audio = max(
@@ -679,63 +1288,119 @@ def choose_formats(formats):
 
     videos = [
         fmt
-        for fmt in usable
-        if has_video(fmt)
-        and compatible_video(fmt)
+        for fmt in all_videos
+        if compatible_video(fmt)
     ]
 
     if not videos:
-        available = max(
+        highest = max(
             (
                 resolution(fmt)
-                for fmt in usable
-                if has_video(fmt)
+                for fmt in all_videos
             ),
             default=0,
         )
 
         raise WorkerError(
-            "No video matches the selected quality and container. "
-            f"Highest detected resolution: {available}p. "
-            "Try Original / MKV."
+            "No video matches the requested resolution "
+            "and output container. "
+            f"Highest detected resolution: {highest}p."
         )
 
-    video = max(videos, key=video_rank)
+    video = max(
+        videos,
+        key=video_rank,
+    )
 
     if audio_only:
-        audio = max(audio_only, key=audio_rank)
+        audio = max(
+            audio_only,
+            key=audio_rank,
+        )
 
-    elif has_audio(video) and compatible_audio(video):
+    elif (
+        has_audio(video)
+        and compatible_audio(video)
+    ):
         audio = video
 
     else:
-        audio = max(audio_candidates, key=audio_rank)
+        audio = max(
+            audio_candidates,
+            key=audio_rank,
+        )
 
     return video, audio
 
+
+# ============================================================
+# DISK SPACE
+# ============================================================
+
+def check_disk(required):
+    if not config.CHECK_DISK_SPACE:
+        return
+
+    free = shutil.disk_usage(
+        ROOT
+    ).free
+
+    margin = (
+        config.DISK_MARGIN_MB * MIB
+    )
+
+    required = int(required) + margin
+
+    diagnostic(
+        f"Disk available: {free / GIB:.2f}GB. "
+        f"Estimated required: {required / GIB:.2f}GB."
+    )
+
+    if free < required:
+        raise WorkerError(
+            "Insufficient disk space. "
+            f"Required: {required / GIB:.2f}GB. "
+            f"Available: {free / GIB:.2f}GB."
+        )
+
+
+# ============================================================
+# DOWNLOAD PROGRESS
+# ============================================================
 
 def progress_hook(data):
     global LAST_PROGRESS
 
     status = data.get("status")
 
-    if status not in ("downloading", "finished"):
+    if status not in (
+        "downloading",
+        "finished",
+    ):
         return
 
     info = data.get("info_dict") or {}
 
-    key = str(info.get("format_id") or "")
+    key = str(
+        info.get("format_id") or ""
+    )
 
     if key not in STREAM_TOTALS:
         return
 
     downloaded = int(
-        positive_number(data.get("downloaded_bytes"))
+        positive_number(
+            data.get("downloaded_bytes")
+        )
     )
 
     total = int(
-        positive_number(data.get("total_bytes"))
-        or positive_number(data.get("total_bytes_estimate"))
+        positive_number(
+            data.get("total_bytes")
+        )
+        or positive_number(
+            data.get("total_bytes_estimate")
+        )
         or STREAM_TOTALS.get(key, 0)
     )
 
@@ -744,16 +1409,22 @@ def progress_hook(data):
 
         if filename:
             try:
-                downloaded = Path(filename).stat().st_size
+                downloaded = Path(
+                    filename
+                ).stat().st_size
+
             except OSError:
                 pass
 
         downloaded = downloaded or total
 
-        STREAM_FINISHED.add(key)
-
         if downloaded:
             total = downloaded
+
+        diagnostic(
+            f"Format {key} download finished. "
+            f"Size: {downloaded / MIB:.2f}MB."
+        )
 
     STREAM_DONE[key] = downloaded
 
@@ -766,20 +1437,22 @@ def progress_hook(data):
 
     if (
         status != "finished"
-        and now - LAST_PROGRESS < 0.35
+        and now - LAST_PROGRESS < 0.4
     ):
         return
 
     LAST_PROGRESS = now
 
-    processed = sum(STREAM_DONE.values())
+    processed = sum(
+        STREAM_DONE.values()
+    )
 
     known = all(
         value > 0
         for value in STREAM_TOTALS.values()
     )
 
-    overall_total = (
+    total_size = (
         sum(STREAM_TOTALS.values())
         if known
         else 0
@@ -788,12 +1461,20 @@ def progress_hook(data):
     emit(
         "progress",
         done=processed,
-        total=overall_total,
-        speed=positive_number(data.get("speed")),
+        total=total_size,
+        speed=positive_number(
+            data.get("speed")
+        ),
     )
 
 
+# ============================================================
+# PLAYLIST PROCESSING
+# ============================================================
+
 def playlist_entries(url):
+    set_stage("Playlist extraction")
+
     options = get_options()
 
     options.update({
@@ -814,42 +1495,155 @@ def playlist_entries(url):
 
     if not info:
         raise WorkerError(
-            "Unable to retrieve the YouTube playlist."
+            "YouTube returned no playlist information."
         )
 
     entries = []
 
-    for item in info.get("entries") or []:
-        if not item:
+    for entry in info.get("entries") or []:
+        if not entry:
             continue
 
-        video_id = item.get("id") or ""
+        video_id = entry.get("id") or ""
 
-        if re.fullmatch(
+        if not re.fullmatch(
             r"[A-Za-z0-9_-]{11}",
             video_id,
         ):
-            entries.append(
-                "https://www.youtube.com/watch?v="
-                + video_id
-            )
+            continue
+
+        entries.append(
+            "https://www.youtube.com/watch?v="
+            + video_id
+        )
 
     if not entries:
         raise WorkerError(
             "The playlist contains no accessible videos."
         )
 
+    diagnostic(
+        f"Playlist entries found: {len(entries)}."
+    )
+
     return entries
 
 
-def run_ffmpeg(arguments):
-    emit(
-        "diagnostic",
-        message="Merging original media streams.",
-    )
+# ============================================================
+# ACTUAL OUTPUT FILE DETECTION
+# ============================================================
+
+def valid_download_path(value):
+    if not value:
+        return None
 
     try:
-        result = subprocess.run(
+        path = Path(value).resolve()
+
+        if path.parent != ROOT:
+            return None
+
+        if not path.is_file():
+            return None
+
+        if path.stat().st_size <= 0:
+            return None
+
+        if path.name.endswith(
+            (
+                ".part",
+                ".tmp",
+                ".ytdl",
+                ".temp",
+            )
+        ):
+            return None
+
+        return path
+
+    except OSError:
+        return None
+
+
+def locate_downloads(
+    info,
+    selected,
+    recorded,
+):
+    actual = {}
+
+    for entry in info.get(
+        "requested_downloads"
+    ) or []:
+        key = str(
+            entry.get("format_id") or ""
+        )
+
+        path = valid_download_path(
+            entry.get("filepath")
+            or entry.get("_filename")
+        )
+
+        if key and path:
+            actual[key] = path
+
+    for key, original_path in recorded.items():
+        path = valid_download_path(
+            original_path
+        )
+
+        if path:
+            actual.setdefault(
+                key,
+                path,
+            )
+
+    for fmt in selected:
+        key = str(
+            fmt["format_id"]
+        )
+
+        if key in actual:
+            continue
+
+        candidates = []
+
+        for candidate in ROOT.glob(
+            "stream_*"
+        ):
+            if not candidate.name.startswith(
+                f"stream_{key}."
+            ):
+                continue
+
+            path = valid_download_path(
+                candidate
+            )
+
+            if path:
+                candidates.append(path)
+
+        if len(candidates) == 1:
+            actual[key] = candidates[0]
+
+        else:
+            raise WorkerError(
+                "yt-dlp did not produce a complete "
+                f"output file for format {key}."
+            )
+
+    return actual
+
+
+# ============================================================
+# FFMPEG PROCESSING
+# ============================================================
+
+def run_ffmpeg(arguments):
+    set_stage("FFmpeg stream merging")
+
+    try:
+        process = subprocess.run(
             [
                 "ffmpeg",
                 "-nostdin",
@@ -866,35 +1660,63 @@ def run_ffmpeg(arguments):
 
     except FileNotFoundError:
         raise WorkerError(
-            "FFmpeg is not installed on the server."
+            "FFmpeg is missing from the server."
         ) from None
 
-    if result.returncode:
-        error = (result.stderr or "").lower()
-
-        if "no space left" in error:
-            raise WorkerError(
-                "Insufficient disk space during FFmpeg merging."
-            )
-
-        if "invalid data" in error:
-            raise WorkerError(
-                "A downloaded media stream is incomplete or invalid."
-            )
-
-        raise WorkerError(
-            "FFmpeg could not preserve the selected streams "
-            "in this container. Choose Original / MKV."
+    if process.returncode == 0:
+        diagnostic(
+            "FFmpeg stream copy completed."
         )
+
+        return
+
+    detail = sanitize(
+        process.stderr,
+        limit=800,
+    )
+
+    warning(
+        f"FFmpeg error: {detail}"
+    )
+
+    text = detail.lower()
+
+    if "no space left" in text:
+        raise WorkerError(
+            "Insufficient disk space during FFmpeg merging."
+        )
+
+    if (
+        "invalid data" in text
+        or "end of file" in text
+    ):
+        raise WorkerError(
+            "A downloaded media stream is incomplete or invalid."
+        )
+
+    raise WorkerError(
+        "FFmpeg could not preserve the original streams "
+        "in the selected container. "
+        "Choose Original / MKV."
+    )
 
 
 def verify_output(path):
-    if not path.is_file() or path.stat().st_size <= 0:
+    set_stage("Output verification")
+
+    if (
+        not path.is_file()
+        or path.stat().st_size <= 0
+    ):
         raise WorkerError(
-            "The merged output file is missing or empty."
+            "The final media file is missing or empty."
         )
 
     if not config.VERIFY_DOWNLOAD:
+        diagnostic(
+            "FFprobe verification disabled by configuration."
+        )
+
         return
 
     try:
@@ -903,47 +1725,60 @@ def verify_output(path):
                 "ffprobe",
                 "-v", "error",
                 "-show_entries",
-                "stream=codec_type,codec_name,width,height",
+                "stream=codec_type,codec_name,width,height:"
+                "format=size,duration",
                 "-of", "json",
                 str(path),
             ],
             capture_output=True,
             text=True,
-            timeout=60,
+            timeout=90,
             check=True,
         )
 
-        streams = json.loads(
+        metadata = json.loads(
             result.stdout
-        ).get("streams", [])
+        )
 
     except (
         OSError,
         subprocess.SubprocessError,
         json.JSONDecodeError,
-    ):
+    ) as exc:
+        diagnostic(
+            "FFprobe error type: "
+            + type(exc).__name__
+        )
+
         raise WorkerError(
             "FFprobe could not validate the downloaded media."
         ) from None
 
-    if not any(
-        stream.get("codec_type") == "audio"
+    streams = metadata.get(
+        "streams"
+    ) or []
+
+    audio_streams = [
+        stream
         for stream in streams
-    ):
+        if stream.get("codec_type") == "audio"
+    ]
+
+    video_streams = [
+        stream
+        for stream in streams
+        if stream.get("codec_type") == "video"
+    ]
+
+    if not audio_streams:
         raise WorkerError(
-            "The downloaded media contains no audio stream."
+            "The final output contains no audio stream."
         )
 
     if JOB["mode"] == "video":
-        videos = [
-            stream
-            for stream in streams
-            if stream.get("codec_type") == "video"
-        ]
-
-        if not videos:
+        if not video_streams:
             raise WorkerError(
-                "The downloaded media contains no video stream."
+                "The final output contains no video stream."
             )
 
         actual = max(
@@ -951,73 +1786,28 @@ def verify_output(path):
                 stream.get("width") or 0,
                 stream.get("height") or 0,
             )
-            for stream in videos
+            for stream in video_streams
         )
 
         if actual < int(JOB["vq"]):
             raise WorkerError(
-                "The final video is below the requested "
-                "minimum resolution."
+                "The output resolution is below "
+                "the requested minimum."
             )
 
+        diagnostic(
+            f"Verified resolution: {actual}p."
+        )
 
-def locate_downloads(info, selected, recorded):
-    actual = {}
+    diagnostic(
+        "Output verification successful. "
+        f"Size: {path.stat().st_size / MIB:.2f}MB."
+    )
 
-    for entry in info.get("requested_downloads") or []:
-        format_id = str(entry.get("format_id") or "")
 
-        filepath = entry.get("filepath")
-
-        if not format_id or not filepath:
-            continue
-
-        path = Path(filepath).resolve()
-
-        if (
-            path.parent == ROOT
-            and path.is_file()
-            and path.stat().st_size > 0
-        ):
-            actual[format_id] = path
-
-    for format_id, path in recorded.items():
-        if (
-            path.parent == ROOT
-            and path.is_file()
-            and path.stat().st_size > 0
-        ):
-            actual.setdefault(format_id, path)
-
-    for fmt in selected:
-        format_id = str(fmt["format_id"])
-
-        if format_id in actual:
-            continue
-
-        candidates = [
-            path
-            for path in ROOT.glob("stream_*")
-            if path.is_file()
-            and path.name.startswith(
-                f"stream_{format_id}."
-            )
-            and not path.name.endswith(
-                (".part", ".ytdl", ".tmp")
-            )
-            and path.stat().st_size > 0
-        ]
-
-        if len(candidates) == 1:
-            actual[format_id] = candidates[0]
-        else:
-            raise WorkerError(
-                "yt-dlp completed without producing "
-                f"the selected media stream ({format_id})."
-            )
-
-    return actual
-
+# ============================================================
+# MEDIA DOWNLOAD
+# ============================================================
 
 def download_media(url):
     global LAST_PROGRESS
@@ -1031,38 +1821,84 @@ def download_media(url):
     }
 
     def selector(context):
-        formats = context.get("formats") or []
+        set_stage("Format selection")
 
-        video, audio = choose_formats(formats)
+        formats = context.get(
+            "formats"
+        ) or []
+
+        video, audio = choose_formats(
+            formats
+        )
 
         choice["video"] = video
         choice["audio"] = audio
 
-        unique = {}
+        unique_formats = {}
 
         if video:
-            unique[str(video["format_id"])] = video
+            unique_formats[
+                str(video["format_id"])
+            ] = video
 
-        unique[str(audio["format_id"])] = audio
+        unique_formats[
+            str(audio["format_id"])
+        ] = audio
 
         selected.clear()
-        selected.extend(unique.values())
+
+        selected.extend(
+            unique_formats.values()
+        )
 
         STREAM_TOTALS.clear()
         STREAM_DONE.clear()
-        STREAM_FINISHED.clear()
 
         for fmt in selected:
-            key = str(fmt["format_id"])
+            key = str(
+                fmt["format_id"]
+            )
 
-            STREAM_TOTALS[key] = format_size(fmt)
+            STREAM_TOTALS[key] = format_size(
+                fmt
+            )
+
             STREAM_DONE[key] = 0
 
-        estimated = sum(STREAM_TOTALS.values())
+        estimated = sum(
+            STREAM_TOTALS.values()
+        )
 
-        check_disk(estimated * 2)
+        check_disk(
+            estimated * 2
+        )
 
-        if all(STREAM_TOTALS.values()):
+        if video:
+            diagnostic(
+                "Selected video: "
+                f"{video.get('format_id')} | "
+                f"{video.get('width')}x"
+                f"{video.get('height')} | "
+                f"{video.get('vcodec')}."
+            )
+
+        diagnostic(
+            "Selected audio: "
+            f"{audio.get('format_id')} | "
+            f"{audio.get('acodec')} | "
+            f"{audio_bitrate(audio):.0f} kbps."
+        )
+
+        diagnostic(
+            "Selected native formats: "
+            + ", ".join(
+                unique_formats.keys()
+            )
+        )
+
+        if all(
+            STREAM_TOTALS.values()
+        ):
             emit(
                 "progress",
                 done=0,
@@ -1070,14 +1906,11 @@ def download_media(url):
                 speed=0,
             )
 
-        emit(
-            "diagnostic",
-            message=(
-                "Selected native formats: "
-                + ", ".join(unique.keys())
-            ),
-        )
+        set_stage("Media download")
 
+        # Yield individual native streams.
+        # yt-dlp handles each actual download.
+        # FFmpeg merges them afterward without transcoding.
         for fmt in selected:
             yield fmt
 
@@ -1087,20 +1920,22 @@ def download_media(url):
 
         info = data.get("info_dict") or {}
 
-        format_id = str(
+        key = str(
             info.get("format_id") or ""
         )
 
         filename = data.get("filename")
 
-        if filename and format_id:
-            recorded[format_id] = Path(
+        if filename and key:
+            recorded[key] = Path(
                 filename
             ).resolve()
 
     def reject_live(info, *, incomplete=False):
         if info.get("is_live"):
-            return "Active livestreams are not supported."
+            raise WorkerError(
+                "Active livestreams are not supported."
+            )
 
         return None
 
@@ -1108,16 +1943,34 @@ def download_media(url):
 
     options.update({
         "format": selector,
+
         "progress_hooks": [
             progress_hook,
             record_path,
         ],
+
         "match_filter": reject_live,
     })
 
-    LAST_PROGRESS = 0
+    LAST_PROGRESS = 0.0
+
+    set_stage(
+        "YouTube video extraction"
+    )
+
+    diagnostic(
+        "Starting authenticated yt-dlp extraction."
+    )
 
     with yt_dlp.YoutubeDL(options) as ydl:
+        # Accessing cookiejar forces yt-dlp to load the
+        # task-specific cookie file before extraction.
+        jar = ydl.cookiejar
+
+        diagnostic(
+            f"yt-dlp loaded {len(jar)} cookie entries."
+        )
+
         info = ydl.extract_info(
             url,
             download=True,
@@ -1135,8 +1988,12 @@ def download_media(url):
 
     if not selected or not choice["audio"]:
         raise WorkerError(
-            "No downloadable media was selected."
+            "The extractor returned no selected media streams."
         )
+
+    set_stage(
+        "Downloaded file detection"
+    )
 
     paths = locate_downloads(
         info,
@@ -1147,25 +2004,46 @@ def download_media(url):
     video = choice["video"]
     audio = choice["audio"]
 
-    audio_path = paths[str(audio["format_id"])]
+    audio_path = paths[
+        str(audio["format_id"])
+    ]
 
-    title = str(info.get("title") or "YouTube")
+    title = str(
+        info.get("title")
+        or "YouTube"
+    )
+
+    downloaded_size = sum(
+        path.stat().st_size
+        for path in set(paths.values())
+    )
+
+    diagnostic(
+        "Native streams downloaded. "
+        f"Combined size: {downloaded_size / MIB:.2f}MB."
+    )
+
+    check_disk(downloaded_size)
 
     if JOB["mode"] == "audio":
-        codec = audio.get("acodec") or ""
+        codec = (
+            audio.get("acodec") or ""
+        ).lower()
 
         if codec.startswith("opus"):
             extension = "opus"
 
-        elif codec.startswith(("mp4a", "aac")):
+        elif codec.startswith(
+            ("mp4a", "aac")
+        ):
             extension = "m4a"
 
         else:
             extension = "mka"
 
-        output = ROOT / f"media.{extension}"
-
-        check_disk(audio_path.stat().st_size)
+        output = ROOT / (
+            f"media.{extension}"
+        )
 
         run_ffmpeg([
             "-i", str(audio_path),
@@ -1175,7 +2053,9 @@ def download_media(url):
             str(output),
         ])
 
-        bitrate = audio_bitrate(audio)
+        bitrate = audio_bitrate(
+            audio
+        )
 
         quality = (
             f"{codec} • {bitrate:.0f} kbps"
@@ -1189,7 +2069,9 @@ def download_media(url):
                 "The selected video stream is missing."
             )
 
-        video_path = paths[str(video["format_id"])]
+        video_path = paths[
+            str(video["format_id"])
+        ]
 
         extension = (
             "mkv"
@@ -1197,18 +2079,17 @@ def download_media(url):
             else JOB["vf"]
         )
 
-        if extension not in ("mkv", "mp4", "webm"):
+        if extension not in (
+            "mkv",
+            "mp4",
+            "webm",
+        ):
             raise WorkerError(
-                "Invalid video container."
+                "Unsupported output video container."
             )
 
-        output = ROOT / f"media.{extension}"
-
-        check_disk(
-            sum(
-                path.stat().st_size
-                for path in set(paths.values())
-            )
+        output = ROOT / (
+            f"media.{extension}"
         )
 
         if video_path == audio_path:
@@ -1236,33 +2117,41 @@ def download_media(url):
                 "-movflags", "+faststart",
             ])
 
-        arguments.append(str(output))
+        arguments.append(
+            str(output)
+        )
 
-        run_ffmpeg(arguments)
+        run_ffmpeg(
+            arguments
+        )
 
         quality = (
-            f"{video.get('width')}×{video.get('height')} • "
+            f"{video.get('width')}×"
+            f"{video.get('height')} • "
             f"{video.get('fps') or '?'} FPS • "
             f"{video.get('vcodec') or 'Original'}"
         )
 
-    verify_output(output)
-
-    downloaded = sum(
-        path.stat().st_size
-        for path in set(paths.values())
+    verify_output(
+        output
     )
 
     emit(
         "progress",
-        done=downloaded,
-        total=downloaded,
+        done=downloaded_size,
+        total=downloaded_size,
         speed=0,
     )
 
     for path in set(paths.values()):
         if path != output:
-            path.unlink(missing_ok=True)
+            path.unlink(
+                missing_ok=True
+            )
+
+    diagnostic(
+        "Download and native stream processing completed."
+    )
 
     return {
         "filename": output.name,
@@ -1271,53 +2160,206 @@ def download_media(url):
     }
 
 
+# ============================================================
+# TRANSIENT ERROR RETRIES
+# ============================================================
+
+def execute_with_retries(operation, url):
+    attempts = max(
+        1,
+        min(
+            int(
+                getattr(
+                    config,
+                    "DOWNLOAD_ATTEMPTS",
+                    2,
+                )
+            ),
+            3,
+        ),
+    )
+
+    for attempt in range(
+        1,
+        attempts + 1,
+    ):
+        DIAGNOSTIC_ERRORS.clear()
+        DIAGNOSTIC_WARNINGS.clear()
+
+        diagnostic(
+            f"Processing attempt {attempt}/{attempts}."
+        )
+
+        try:
+            if operation == "playlist":
+                return {
+                    "entries": playlist_entries(
+                        url
+                    )
+                }
+
+            if operation == "download":
+                return download_media(
+                    url
+                )
+
+            raise WorkerError(
+                "Unknown worker operation."
+            )
+
+        except WorkerError:
+            raise
+
+        except (
+            DownloadError,
+            OSError,
+            TimeoutError,
+        ) as exc:
+            for detail in exception_details(exc):
+                warning(
+                    f"{STAGE}: {detail}"
+                )
+
+            if (
+                attempt >= attempts
+                or not is_transient(exc)
+            ):
+                raise
+
+            wait = min(
+                15,
+                2 ** attempt,
+            )
+
+            diagnostic(
+                "Temporary network failure. "
+                f"Retrying in {wait} seconds."
+            )
+
+            time.sleep(wait)
+
+    raise WorkerError(
+        "The download attempts were exhausted."
+    )
+
+
+# ============================================================
+# WORKER ENTRY POINT
+# ============================================================
+
 def main():
     global JOB
     global ROOT
     global COOKIE_FILE
 
     try:
-        JOB = json.loads(sys.stdin.readline())
+        raw_input = sys.stdin.readline()
+
+        if not raw_input:
+            raise WorkerError(
+                "The worker received no task configuration."
+            )
+
+        JOB = json.loads(
+            raw_input
+        )
 
         ROOT = Path(
             JOB["folder"]
-        ).resolve()
+        ).expanduser().resolve()
 
         if not ROOT.is_dir():
             raise WorkerError(
                 "The task download directory is missing."
             )
 
+        operation = JOB.get(
+            "operation"
+        )
+
+        if operation not in (
+            "download",
+            "playlist",
+        ):
+            raise WorkerError(
+                "Invalid download operation."
+            )
+
+        if JOB.get("mode") not in (
+            "video",
+            "audio",
+        ):
+            raise WorkerError(
+                "Invalid download mode."
+            )
+
+        if JOB.get("vf") not in (
+            "auto",
+            "mkv",
+            "mp4",
+            "webm",
+        ):
+            raise WorkerError(
+                "Invalid video container."
+            )
+
+        if JOB.get("af") not in (
+            "auto",
+            "m4a",
+            "opus",
+        ):
+            raise WorkerError(
+                "Invalid audio format."
+            )
+
+        if not isinstance(
+            JOB.get("url"),
+            str,
+        ):
+            raise WorkerError(
+                "Missing YouTube URL."
+            )
+
+        verify_dependencies()
+
         COOKIE_FILE = prepare_cookies()
 
-        if JOB["operation"] == "playlist":
-            entries = playlist_entries(
-                JOB["url"]
-            )
+        result = execute_with_retries(
+            operation,
+            JOB["url"],
+        )
 
-            emit(
-                "result",
-                entries=entries,
-            )
-
-        elif JOB["operation"] == "download":
-            result = download_media(
-                JOB["url"]
-            )
-
-            emit(
-                "result",
-                **result,
-            )
-
-        else:
-            raise WorkerError(
-                "Unknown download operation."
-            )
+        emit(
+            "result",
+            **result,
+        )
 
         return 0
 
     except Exception as exc:
+        diagnostic(
+            f"Failure stage: {STAGE}."
+        )
+
+        diagnostic(
+            "Exception type: "
+            + type(exc).__name__
+        )
+
+        details = exception_details(
+            exc
+        )
+
+        for detail in details:
+            warning(
+                f"Original exception: {detail}"
+            )
+
+        for detail in DIAGNOSTIC_ERRORS[-4:]:
+            warning(
+                f"Final yt-dlp diagnostic: {detail}"
+            )
+
         emit(
             "error",
             error_type=type(exc).__name__,
@@ -1327,11 +2369,25 @@ def main():
         return 1
 
     finally:
-        if COOKIE_FILE is not None:
-            try:
-                COOKIE_FILE.unlink(missing_ok=True)
-            except OSError:
-                pass
+        if COOKIE_FILE:
+            with contextlib.suppress(OSError):
+                COOKIE_FILE.unlink(
+                    missing_ok=True
+                )
+
+        if ROOT:
+            with contextlib.suppress(OSError):
+                (
+                    ROOT / "youtube.cookies.txt"
+                ).unlink(
+                    missing_ok=True
+                )
+
+            with contextlib.suppress(OSError):
+                shutil.rmtree(
+                    ROOT / "yt_cache",
+                    ignore_errors=True,
+                )
 
 
 if __name__ == "__main__":
